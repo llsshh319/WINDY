@@ -52,11 +52,14 @@ class BaseExperiment(object):
         seed_everything(args.seed)
         self.data = self._get_data(dataloaders)
         # Derive in_shape and sensible defaults from a real
+        
+        start_time = time.time()
         bx, _ = next(iter(self.data.train_loader))
         # bx: (B, T, C, H, W)
         _, T, C, H, W = bx.shape
         self.args.in_shape = [int(T), int(C), int(H), int(W)]
-        
+        print(f"Time taken to get data from dataloader: {time.time() - start_time} seconds")
+
         # Remove duplicate arguments from args to avoid duplication
         args_dict = self.args.__dict__.copy()
         args_dict.pop('steps_per_epoch', None)
@@ -87,6 +90,7 @@ class BaseExperiment(object):
             accelerator='gpu',
             callbacks=callbacks,
             num_nodes=1,
+            num_sanity_val_steps=0,
             # Avoid hanging in DDP when using subset of visible GPUs
             default_root_dir=self.save_dir,
             logger=logger,

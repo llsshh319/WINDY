@@ -239,9 +239,13 @@ class LIIF(nn.Module):
                 coord_ = coord.clone()
                 coord_[:, :, 0] = (coord_[:, :, 0] + vx * rx + eps_shift).clamp(-1 + 1e-6, 1 - 1e-6)
                 coord_[:, :, 1] = (coord_[:, :, 1] + vy * ry + eps_shift).clamp(-1 + 1e-6, 1 - 1e-6)
-                # sample nearest features and positions
-                q_feat = F.grid_sample(feat, coord_.flip(-1).unsqueeze(1), mode='nearest', align_corners=False)[:, :, 0, :].permute(0, 2, 1)
-                q_coord = F.grid_sample(feat_coord, coord_.flip(-1).unsqueeze(1), mode='nearest', align_corners=False)[:, :, 0, :].permute(0, 2, 1)
+                # # sample nearest features and positions
+                # q_feat = F.grid_sample(feat, coord_.flip(-1).unsqueeze(1), mode='nearest', align_corners=False)[:, :, 0, :].permute(0, 2, 1)
+                # q_coord = F.grid_sample(feat_coord, coord_.flip(-1).unsqueeze(1), mode='nearest', align_corners=False)[:, :, 0, :].permute(0, 2, 1)
+                
+                # sample features and positions using bilinear interpolation
+                q_feat = F.grid_sample(feat, coord_.flip(-1).unsqueeze(1), mode='bilinear', align_corners=False)[:, :, 0, :].permute(0, 2, 1)
+                q_coord = F.grid_sample(feat_coord, coord_.flip(-1).unsqueeze(1), mode='bilinear', align_corners=False)[:, :, 0, :].permute(0, 2, 1)
                 rel_coord = coord - q_coord
                 rel_coord[:, :, 0] *= Hp
                 rel_coord[:, :, 1] *= Wp

@@ -11,10 +11,8 @@ import tqdm
 
 from utils.utils import create_loader
 
-try:
-    import xarray as xr
-except ImportError:
-    xr = None
+import xarray as xr
+from glob import glob
 
 d2r = np.pi / 180
 
@@ -50,11 +48,13 @@ data_map = {
     't2m': '2m_temperature',
     'r': 'relative_humidity',
     's': 'specific_humidity',
+    'q': 'specific_humidity',
     'u10': '10m_u_component_of_wind',
     'u': 'u_component_of_wind',
     'v10': '10m_v_component_of_wind',
     'v': 'v_component_of_wind',
     'tcc': 'total_cloud_cover',
+    'msl': 'mean_sea_level_pressure',
     "lsm": "constants",
     "o": "constants",
     "l": "constants",
@@ -70,7 +70,8 @@ mv_data_map = {
 data_keys_map = {
     'o': 'orography',
     'l': 'lat2d',
-    's': 'q'
+    's': 'q',
+    'msl': 'msl'
 }
 
 
@@ -87,12 +88,14 @@ class WeatherBenchDataset(Dataset):
         levels (int|list|"all"): Level(s) to use.
         data_split (str): The resolution (degree) of Wheather Bench splits.
         use_augment (bool): Whether to use augmentations (defaults to False).
+        prefetch_all (bool): Whether to preload all data into memory for faster access (defaults to False).
     """
 
     def __init__(self, data_root, data_name, training_time,
                  idx_in, idx_out, step=1, levels=['50'], data_split='5_625',
                  mean=None, std=None,
-                 transform_data=None, transform_labels=None, use_augment=False):
+                 transform_data=None, transform_labels=None, use_augment=False,
+                 prefetch_all=False):
         super().__init__()
         self.data_root = data_root
         self.data_split = data_split
@@ -107,158 +110,259 @@ class WeatherBenchDataset(Dataset):
         self.transform_data = transform_data
         self.transform_labels = transform_labels
         self.use_augment = use_augment
+        self.prefetch_all = prefetch_all
 
         self.time = None
         self.time_size = self.training_time
 
         self.data, self.mean, self.std = [], [], []
+        self.prefetched_data = None
 
-        if levels == 'all':
-            levels = ['50', '250', '500', '600', '700', '850', '925']
-        levels = levels if isinstance(levels, list) else [levels]
-        levels = [int(level) for level in levels]
+        if levels != 'all':
+            levels = levels if isinstance(levels, list) else [levels]
+            levels = [int(level) for level in levels]
         if isinstance(data_name, str) and data_name in mv_data_map:
             data_names = mv_data_map[data_name]
         else:
             data_names = data_name if isinstance(data_name, list) else [data_name]
 
-        for name in tqdm.tqdm(data_names):
-            data, mean, std = self._load_data_xarray(data_name=name, levels=levels)
-            self.data.append(data)
-            self.mean.append(mean)
-            self.std.append(std)
-
-        # for i, data in enumerate(self.data):
-        #     if data.shape[0] != self.time_size:
-        #         self.data[i] = data.repeat(self.time_size, axis=0)
-
-        self.data = np.concatenate(self.data, axis=1)
-        self.mean = np.concatenate(self.mean, axis=1)
-        self.std = np.concatenate(self.std, axis=1)
+        self._load_data_xarray(levels=levels)
 
         # Robust valid index computation so that i+offsets stay within [0, T-1]
         min_offset = int(min(np.min(self.idx_in), np.min(self.idx_out)))
         max_offset = int(max(np.max(self.idx_in), np.max(self.idx_out)))
         start = 0 if min_offset >= 0 else -min_offset
-        end = int(self.data.shape[0]) - (max_offset if max_offset > 0 else 0)
+        end = len(self.data.time) - (max_offset if max_offset > 0 else 0)
         end = max(start, end)
         self.valid_idx = np.arange(start, end)
+        
+        # Prefetch all data if requested
+        if self.prefetch_all:
+            self._prefetch_data()
+        pass
 
-    def _load_data_xarray(self, data_name, levels):
+    def _load_data_xarray(self, levels):
         """Loading full data with xarray (.nc directory, single .nc, or single .zarr)."""
-        try:
-            if isinstance(self.data_root, str):
-                if self.data_root.endswith('.zarr'):
-                    dataset = xr.open_zarr(self.data_root)
-                elif self.data_root.endswith('.nc'):
-                    dataset = xr.open_dataset(self.data_root)
-                else:
-                    # directory: try subdir layout .../<var>/<var>*.nc, else flat .../*<var>*.nc
-                    subdir = osp.join(self.data_root, data_map[data_name])
-                    pattern = None
-                    if osp.isdir(subdir):
-                        pattern = osp.join(subdir, f"{data_map[data_name]}*.nc")
-                    else:
-                        pattern = osp.join(self.data_root, f"*{data_map[data_name]}*.nc")
-                    dataset = xr.open_mfdataset(pattern, combine='by_coords')
-            else:
-                pattern = self.data_root+'/{}/{}*.nc'.format(data_map[data_name], data_map[data_name])
-                dataset = xr.open_mfdataset(pattern, combine='by_coords')
-        except (AttributeError, ValueError):
-            assert False and 'Please install xarray and its dependency (e.g., netcdf4), ' \
-                                'pip install xarray==0.19.0,' \
-                                'pip install netcdf4 h5netcdf dask'
-        except OSError:
-            print("OSError: Invalid path {}/{}/*.nc".format(self.data_root, data_map[data_name]))
-            assert False
+        # variable_lst = ["u_component_of_wind", "2m_temperature", "constants"]
+        variable_lst = ["u_component_of_wind", "v_component_of_wind", "temperature", "specific_humidity", "geopotential", "2m_temperature", "10m_u_component_of_wind", "10m_v_component_of_wind", "constants"]
+        file_list = []
+        for variable in variable_lst:
+            file_list.extend(glob(f"{self.data_root}/{variable}/*"))
+        dataset = xr.open_mfdataset(
+            file_list,
+            combine="by_coords",
+            chunks={"time": 24},
+            # chunks={"time": 12, "lat": 128, "lon": 256},
+            # data_vars="minimal", coords="minimal",
+            # compat="override", join="override",
+            # combine_attrs="drop"
+        )
+        dataset = dataset.drop_vars(["lat2d", "lon2d"])
 
-        # ###########
-        # dataset = dataset.isel(time=slice(0, 100))
-        # ###########
+        if isinstance(self.training_time, (list, tuple)) and len(self.training_time) == 2:
+            dataset = dataset.sel(time=slice(*self.training_time))
+            print(f"slice time: {self.training_time}, len: {len(dataset.time)}")
+            
+        # lat = dataset["latitude"] if "latitude" in dataset.coords else dataset["lat"]
+        # # 위도가 내림차순(90→-90)이면 한 방에 뒤집기
+        # if np.all(np.diff(lat.values) < 0):
+        #     dataset = dataset.isel({lat.name: slice(None, None, -1)})
 
-        if 'time' not in dataset.indexes:
-            dataset = dataset.expand_dims(dim={"time": 1}, axis=0)
-        else:
-            # Respect training_time only if it's a range; allow scalar or single value
-            if isinstance(self.training_time, (list, tuple)) and len(self.training_time) == 2:
-                dataset = dataset.sel(time=slice(*self.training_time))
-            # # reduce to per-frame (single) timestep
-            # dataset = dataset.isel(time=slice(0, 1))
-            # self.time_size = 1
-        lat = dataset["latitude"] if "latitude" in dataset.coords else dataset["lat"]
-        # 위도가 내림차순(90→-90)이면 한 방에 뒤집기
-        if np.all(np.diff(lat.values) < 0):
-            dataset = dataset.isel({lat.name: slice(None, None, -1)})
+        # if 'level' != "all":
+        #     dataset = dataset.sel(level=np.array(levels))
 
-        if 'level' not in dataset.indexes:
-            dataset = dataset.expand_dims(dim={"level": 1}, axis=1)
-        else:
-            if 't2m' in data_name:
-            # If 'level' exists but is not needed, squeeze it to size 1 (drop all but one level)
-                dataset = dataset.isel(level=0)
-                dataset = dataset.expand_dims(dim={"level": 1}, axis=1)
-            else:
-                dataset = dataset.sel(level=np.array(levels))
+        # print("start persist")
+        # # dataset = dataset.chunk({"time": 12, "lat": 128, "lon": 256})
+        # dataset = dataset.persist() 
+        # print("end persist")
 
-        # Select correct variable key depending on storage
-        if data_name in data_keys_map:
-            var_key = data_keys_map[data_name]
-        else:
-            if isinstance(self.data_root, str) and self.data_root.endswith('.zarr'):
-                var_key = data_map.get(data_name, data_name)
-            else:
-                var_key = data_name
-        arr = dataset.get(var_key)
-        if arr is None:
-            # Fallback: try mapped name or common aliases
-            fallback_keys = []
-            if data_name in data_map:
-                fallback_keys.append(data_map[data_name])
-            # add a few common possibilities
-            if data_name == 't2m':
-                fallback_keys += ['t2m', '2m_temperature']
-            for k in fallback_keys:
-                tmp = dataset.get(k)
-                if tmp is not None:
-                    arr = tmp
-                    break
-        assert arr is not None, f"Variable '{var_key}' not found in dataset. Available: {list(dataset.data_vars.keys())}"
-        data = arr.values
 
-        mean = data.mean().reshape(1, 1, 1)
-        std = data.std().reshape(1, 1, 1)
-        # mean = dataset.mean('time').mean(('lat', 'lon')).compute()[data_name].values
-        # std = dataset.std('time').mean(('lat', 'lon')).compute()[data_name].values
-        data = (data - mean) / std
+        
+        # # Select correct variable key depending on storage
+        # if data_name in data_keys_map:
+        #     var_key = data_keys_map[data_name]
+        # else:
+        #     if isinstance(self.data_root, str) and self.data_root.endswith('.zarr'):
+        #         var_key = data_map.get(data_name, data_name)
+        #     else:
+        #         var_key = data_name
+        # arr = dataset.get(var_key)
+        # if arr is None:
+        #     # Fallback: try mapped name or common aliases
+        #     fallback_keys = []
+        #     if data_name in data_map:
+        #         fallback_keys.append(data_map[data_name])
+        #     # add a few common possibilities
+        #     if data_name == 't2m':
+        #         fallback_keys += ['t2m', '2m_temperature']
+        #     for k in fallback_keys:
+        #         tmp = dataset.get(k)
+        #         if tmp is not None:
+        #             arr = tmp
+        #             break
+        # assert arr is not None, f"Variable '{var_key}' not found in dataset. Available: {list(dataset.data_vars.keys())}"
+        # data = arr.values
 
-        return data, mean, std
+        self.level_vars = [name for name, var in dataset.data_vars.items() if "level" in var.dims]
+        self.single_vars = [name for name, var in dataset.data_vars.items() if "level" not in var.dims]
 
-    def _augment_seq(self, seqs, crop_scale=0.96):
-        """Augmentations as a video sequence"""
-        _, _, h, w = seqs.shape  # original shape, e.g., [4, 1, 128, 256]
-        seqs = F.interpolate(seqs, scale_factor=1 / crop_scale, mode='bilinear')
-        _, _, ih, iw = seqs.shape
-        # Random Crop
-        x = np.random.randint(0, ih - h + 1)
-        y = np.random.randint(0, iw - w + 1)
-        seqs = seqs[:, :, x:x+h, y:y+w]
-        # Random Flip
-        if random.randint(0, 1):
-            seqs = torch.flip(seqs, dims=(3, ))  # horizontal flip
-        return seqs
+
+        import pickle
+        self.norm_stats = pickle.load(open('norm_stats.pkl', 'rb'))
+        self.norm_level = np.array([(self.norm_stats[name][0], self.norm_stats[name][1]) for name in self.level_vars]).T
+        self.norm_single = np.array([(self.norm_stats[name][0], self.norm_stats[name][1]) for name in self.single_vars]).T
+        self.data = dataset
+        
+    def _prefetch_data(self):
+        """Preload all data into memory for faster access."""
+        print("Prefetching all data into memory...")
+        
+        # # Get all valid time indices
+        # all_indices = []
+        # for i in range(len(self.valid_idx)):
+        #     base_idx = self.valid_idx[i]
+        #     # Collect all indices needed for this sample
+        #     sample_indices = []
+        #     sample_indices.extend(base_idx + self.idx_in)
+        #     sample_indices.extend(base_idx + self.idx_out)
+        #     all_indices.extend(sample_indices)
+        
+        # Get all time indices (entire dataset)
+        total_time_len = len(self.data.time)
+        all_indices = list(range(total_time_len))
+        
+        print(f"Prefetching {total_time_len} time steps...")
+        
+        # Preload level variables
+        level_data = {}
+        for var_name in self.level_vars:
+            print(f"Prefetching {var_name}...")
+            level_data[var_name] = torch.tensor(
+                self.data[var_name].to_numpy()
+            )
+        
+        # Preload single variables  
+        single_data = {}
+        for var_name in self.single_vars:
+            print(f"Prefetching {var_name}...")
+            single_data[var_name] = torch.tensor(
+                self.data[var_name].to_numpy()
+            )
+        
+        # Store prefetched data with simple index mapping
+        self.prefetched_data = {
+            'level_data': level_data,
+            'single_data': single_data,
+            'time_indices': all_indices,
+            # 'index_map': {idx: idx for idx in all_indices}  # Direct mapping since we have all indices
+        }
+        
+        print("Data prefetching completed!")
+
+    # def _augment_seq(self, seqs, crop_scale=0.96):
+    #     """Augmentations as a video sequence"""
+    #     _, _, h, w = seqs.shape  # original shape, e.g., [4, 1, 128, 256]
+    #     seqs = F.interpolate(seqs, scale_factor=1 / crop_scale, mode='bilinear')
+    #     _, _, ih, iw = seqs.shape
+    #     # Random Crop
+    #     x = np.random.randint(0, ih - h + 1)
+    #     y = np.random.randint(0, iw - w + 1)
+    #     seqs = seqs[:, :, x:x+h, y:y+w]
+    #     # Random Flip
+    #     if random.randint(0, 1):
+    #         seqs = torch.flip(seqs, dims=(3, ))  # horizontal flip
+    #     return seqs
 
     def __len__(self):
         return self.valid_idx.shape[0]
 
     def __getitem__(self, index):
         index = self.valid_idx[index]
-        data = torch.tensor(self.data[index+self.idx_in])
-        labels = torch.tensor(self.data[index+self.idx_out])
-        if self.use_augment:
-            len_data = self.idx_in.shape[0]
-            seqs = self._augment_seq(torch.cat([data, labels], dim=0), crop_scale=0.96)
-            data = seqs[:len_data, ...]
-            labels = seqs[len_data:, ...]
+        
+        if self.prefetch_all and self.prefetched_data is not None:
+            
+            # Get data for input indices
+            time_idx = index + self.idx_in
+            # prefetch_idx = self.prefetched_data[time_idx]
+            prefetch_idx = time_idx
+            
+            
+            # Level variables
+            level_data_sample = []
+            for var_name in self.level_vars:
+                level_data_sample.append((self.prefetched_data['level_data'][var_name][prefetch_idx] - self.norm_stats[var_name][0]) / self.norm_stats[var_name][1])
+            
+            # Single variables
+            single_data_sample = []
+            for var_name in self.single_vars:
+                append_data = self.prefetched_data['single_data'][var_name]
+                if append_data.ndim == 2:
+                    append_data = append_data[None, :, :].repeat(len(prefetch_idx), 1, 1)
+                else:
+                    append_data = append_data[prefetch_idx, :]
+                single_data_sample.append((append_data - self.norm_stats[var_name][0]) / self.norm_stats[var_name][1])
+            
+            data_level = torch.stack(level_data_sample)
+            data_single = torch.stack(single_data_sample)
+
+
+            # Get labels for output indices
+            time_idx = index + self.idx_out
+            # prefetch_idx = self.prefetched_data[time_idx]
+            prefetch_idx = time_idx
+
+            # Level variables
+            level_data_sample = []
+            for var_name in self.level_vars:
+                level_data_sample.append((self.prefetched_data['level_data'][var_name][prefetch_idx] - self.norm_stats[var_name][0]) / self.norm_stats[var_name][1])
+            
+            # Single variables
+            single_data_sample = []
+            for var_name in self.single_vars:
+                append_data = self.prefetched_data['single_data'][var_name]
+                if append_data.ndim == 2:
+                    append_data = append_data[None, :, :].repeat(len(prefetch_idx), 1, 1)
+                else:
+                    append_data = append_data[prefetch_idx, :]
+                single_data_sample.append((append_data - self.norm_stats[var_name][0]) / self.norm_stats[var_name][1])
+            
+            labels_level = torch.stack(level_data_sample)
+            labels_single = torch.stack(single_data_sample)
+            
+        else:
+            # Original lazy loading
+            ## level data shaep = feat, time, level, lat, lon
+            ## single data shaep = feat, time, lat, lon
+            data_level = torch.tensor((self.data[self.level_vars].isel(time=index+self.idx_in).to_array().to_numpy() - self.norm_level[0][:,None,None,None,None]) / self.norm_level[1][:,None,None,None,None])
+            data_single = torch.tensor((self.data[self.single_vars].isel(time=index+self.idx_in).to_array().to_numpy() - self.norm_single[0][:,None,None,None]) / self.norm_single[1][:,None,None,None])
+            labels_level = torch.tensor((self.data[self.level_vars].isel(time=index+self.idx_out).to_array().to_numpy() - self.norm_level[0][:,None,None,None,None]) / self.norm_level[1][:,None,None,None,None])
+            labels_single = torch.tensor((self.data[self.single_vars].isel(time=index+self.idx_out).to_array().to_numpy() - self.norm_single[0][:,None,None,None]) / self.norm_single[1][:,None,None,None])
+        
+        F, T, L, H, W = data_level.shape
+        # print(data_level.shape, data_single.shape, labels_level.shape, labels_single.shape)
+
+        data = torch.cat([data_level.permute(1, 0, 2, 3, 4).reshape(-1, F*L, H, W), data_single.permute(1, 0, 2, 3)], dim=1).float()
+        labels = torch.cat([labels_level.permute(1, 0, 2, 3, 4).reshape(-1, F*L, H, W), labels_single.permute(1, 0, 2, 3)], dim=1).float()
+        labels = labels[:,[65]]
+        # print(data.shape, labels.shape)
+        # if self.use_augment:
+        #     len_data = self.idx_in.shape[0]
+        #     seqs = self._augment_seq(torch.cat([data, labels], dim=0), crop_scale=0.96)
+        #     data = seqs[:len_data, ...]
+        #     labels = seqs[len_data:, ...]
+
+
+
+        # # data_level = torch.tensor(self.data[self.level_vars].isel(time=index+self.idx_in).to_array().to_numpy())
+        # data_single = torch.tensor(self.data[self.single_vars].isel(time=index+self.idx_in).to_array().to_numpy())
+        # # labels_level = torch.tensor(self.data[self.level_vars].isel(time=index+self.idx_out).to_array().to_numpy())
+        # labels_single = torch.tensor(self.data[self.single_vars].isel(time=index+self.idx_out).to_array().to_numpy())
+        # # print(data_single.shape, labels_single.shape)
+
+        # data = data_single.permute(1, 0, 2, 3).float().repeat(1, 10, 1, 1)
+        # labels = labels_single.permute(1, 0, 2, 3).float().repeat(1, 10, 1, 1)
+
+        
         return data, labels
 
 
@@ -276,6 +380,7 @@ def load_data(batch_size,
               step=1,
               levels=None,
               distributed=False, use_augment=False, use_prefetcher=False, drop_last=False,
+              prefetch_all=False,
               **kwargs):
 
     assert data_split in ['5_625', '2_8125', '1_40625', '0_25']
@@ -302,7 +407,8 @@ def load_data(batch_size,
                                     training_time=train_time,
                                     idx_in=idx_in,
                                     idx_out=idx_out,
-                                    step=step, levels=levels, use_augment=use_augment)
+                                    step=step, levels=levels, use_augment=use_augment,
+                                    prefetch_all=prefetch_all)
     vali_set = WeatherBenchDataset(weather_dataroot,
                                     data_name=data_name, data_split=data_split,
                                     training_time=val_time,
@@ -310,7 +416,8 @@ def load_data(batch_size,
                                     idx_out=idx_out,
                                     step=step, levels=levels, use_augment=False,
                                     mean=train_set.mean,
-                                    std=train_set.std)
+                                    std=train_set.std,
+                                    prefetch_all=prefetch_all)
     test_set = WeatherBenchDataset(weather_dataroot,
                                     data_name, data_split=data_split,
                                     training_time=test_time,
@@ -318,7 +425,8 @@ def load_data(batch_size,
                                     idx_out=idx_out,
                                     step=step, levels=levels, use_augment=False,
                                     mean=train_set.mean,
-                                    std=train_set.std)
+                                    std=train_set.std,
+                                    prefetch_all=prefetch_all)
 
     dataloader_train = create_loader(train_set,
                                      batch_size=batch_size,
@@ -373,7 +481,55 @@ def get_dataset(dataname, batch_size, val_batch_size, num_workers, data_root, di
 
 
 
+if __name__ == '__main__':
+    import time
+    start_time = time.time()
+    variable_lst = ["u_component_of_wind", "v_component_of_wind", "temperature", "specific_humidity", "geopotential", "2m_temperature", "10m_u_component_of_wind", "10m_v_component_of_wind", "constants"]
 
+    file_list = []
+    for variable in variable_lst:
+        file_list.extend(glob(f"/hub_data3/seunghun/{variable}/*"))
+    dataset = xr.open_mfdataset(
+        file_list,
+        combine="by_coords",
+        chunks={"time": 36},
+        # chunks={"time": 100},
+        # data_vars="minimal", coords="minimal",
+        # compat="override", join="override",
+        # combine_attrs="drop"
+    )
+    dataset = dataset.drop_vars(["lat2d", "lon2d"])
+        
+    lat = dataset["latitude"] if "latitude" in dataset.coords else dataset["lat"]
+    # 위도가 내림차순(90→-90)이면 한 방에 뒤집기
+    if np.all(np.diff(lat.values) < 0):
+        dataset = dataset.isel({lat.name: slice(None, None, -1)})
+
+    level_vars = [name for name, var in dataset.data_vars.items() if "level" in var.dims]
+    single_vars = [name for name, var in dataset.data_vars.items() if "level" not in var.dims]
+
+    index = 0
+    idx_in = np.array([-11, -10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0])
+    idx_out = np.array([1])
+    ## level data shaep = feat, time, level, lat, lon
+    ## single data shaep = feat, time, lat, lon
+    data = dataset
+    print(time.time() - start_time)
+    for i in range(30,40):
+        start_time = time.time()
+        # xda = data.isel(time=slice(0,12)).to_dataarray("variable").transpose("time", "lon", "lat", "variable", "level").to_numpy()
+        # xda = data.isel(time=slice(i*24,i*24+12)).to_dataarray("variable").to_numpy()
+        # print(xda.shape)
+        data_level = torch.tensor(data[level_vars].isel(time=i+idx_in).to_array().to_numpy())
+        data_single = torch.tensor(data[single_vars].isel(time=i+idx_in).to_array().to_numpy())
+        labels_level = torch.tensor(data[level_vars].isel(time=i+idx_out).to_array().to_numpy())
+        labels_single = torch.tensor(data[single_vars].isel(time=i+idx_out).to_array().to_numpy())
+        F, T, L, H, W = data_level.shape
+
+        data_out = torch.cat([data_level.permute(1, 0, 2, 3, 4).reshape(-1, F*L, H, W), data_single.permute(1, 0, 2, 3)], dim=1)
+        labels_out = torch.cat([labels_level.permute(1, 0, 2, 3, 4).reshape(-1, F*L, H, W), labels_single.permute(1, 0, 2, 3)], dim=1)
+        print(data_out.shape, labels_out.shape)
+        print(time.time() - start_time)
 # if __name__ == '__main__':
 #     from openstl.core import metric
 #     data_split=['5_625', '1_40625']

@@ -37,23 +37,25 @@
             "program": "/hub_data1/seunghun/OpenSTL/train.py",
             "args": [
                 "-d", "weather_t2m_1_40625",
-                "--ex_name", "weather_simvp_inr_ode_mulhash",
+                "--ex_name", "test",
                 "--gpus", "0", 
                 "--wandb_project", "OpenSTL",
-                "--data_root", "/hub_data3/seunghun/2m_temperature", //2m_temperature_2010_1.40625deg.nc
-                "--batch_size", "30",
+                "--data_root", "/hub_data3/seunghun",
+                "--batch_size", "10",
                 "--train_mask", "0.01",
                 "--coord_encoding", "hashgrid",
                 "--hash_num_levels", "5",
                 "--hash_features_per_level", "2",
                 "--hash_log2_hashmap_size", "15",
                 "--hash_base_resolution", "16",
-                "--hash_per_level_scale", "2"
+                "--hash_per_level_scale", "2",
+                // "--num_workers", "0"
+                "--prefetch_all"
             ],
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
             "env": {
-                "CUDA_VISIBLE_DEVICES": "0"
+                "CUDA_VISIBLE_DEVICES": "1"
             }
         },
         {

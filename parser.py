@@ -27,17 +27,19 @@ def create_parser():
     parser.add_argument('--batch_size', '-b', default=4, type=int, help='Training batch size')
     parser.add_argument('--val_batch_size', '-vb', default=4, type=int, help='Validation batch size')
     parser.add_argument('--num_workers', default=8, type=int)
-    parser.add_argument('--data_root', default='/hub_data3/seunghun/2m_temperature')
-    parser.add_argument('--dataname', '-d', default='weather_t2m_1_40625', type=str,
+    parser.add_argument('--data_root', default='/hub_data3/seunghun')
+    parser.add_argument('--dataname', '-d', default='weather_all_1_40625', type=str,
                         choices=['weather', 'weather_t2m_5_625', 'weather_mv_4_28_s6_5_625', 'weather_mv_4_4_s6_5_625',
                                 'weather_r_5_625', 'weather_uv10_5_625', 'weather_tcc_5_625', 'weather_t2m_1_40625',
-                                'weather_r_1_40625', 'weather_uv10_1_40625', 'weather_tcc_1_40625'],
-                        help='Dataset name (default: "weather_t2m_1_40625")')
+                                'weather_r_1_40625', 'weather_uv10_1_40625', 'weather_tcc_1_40625', 'weather_all_1_40625'],
+                        help='Dataset name (default: "weather_all_1_40625")')
 
     parser.add_argument('--use_augment', action='store_true', default=False,
                         help='Whether to use image augmentations for training')
     parser.add_argument('--use_prefetcher', action='store_true', default=False,
                         help='Whether to use prefetcher for faster data loading')
+    parser.add_argument('--prefetch_all', action='store_true', default=False,
+                        help='Whether to preload all data into memory for faster access')
     parser.add_argument('--drop_last', action='store_true', default=False,
                         help='Whether to drop the last batch in the val data loading')
 
@@ -48,15 +50,15 @@ def create_parser():
     parser.add_argument('--idx_in', nargs='+', type=int, default=None, help='Indices for input sequence')
     parser.add_argument('--idx_out', nargs='+', type=int, default=None, help='Indices for output sequence')
                         
-    parser.add_argument('--train_time', nargs=2, type=str, default=['1979','2015'],
+    parser.add_argument('--train_time', nargs=2, type=str, default=['2015','2015'],
                         help='Train time range [start end] (e.g., 2010 2010)')
-    parser.add_argument('--val_time', nargs=2, type=str, default=['2016','2016'],
+    parser.add_argument('--val_time', nargs=2, type=str, default=['2016','2015'],
                         help='Validation time range [start end]')
-    parser.add_argument('--test_time', nargs=2, type=str, default=['2017','2018'],
+    parser.add_argument('--test_time', nargs=2, type=str, default=['2017','2016'],
                         help='Test time range [start end]')
-    parser.add_argument('--data_name', type=str, default='t2m',
-                        help='WeatherBench variable short name (e.g., t2m, r, uv10, mv)')
-    parser.add_argument('--levels', nargs='+', type=int, default=[50],
+    parser.add_argument('--data_name', nargs='+', type=str, default=['t2m', 't', 'z', 'q', 'u', 'v', 'u10', 'v10', 'msl'],
+                        help='WeatherBench variable short names (e.g., t2m, t, z, q, u, v, u10, v10, msl)')
+    parser.add_argument('--levels', nargs='+', type=int, default=[50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 1000],
                         help='Pressure levels to use (if applicable)')
 
     # method parameters

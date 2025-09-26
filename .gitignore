@@ -3,3 +3,5 @@ work_dirs
 visualize
 .vscode/
 **/__pycache__
+*.gif
+*test*

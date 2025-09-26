@@ -21,6 +21,7 @@ def parse_args():
     parser.add_argument('--aft_seq_length', type=int, default=None, help='Number of future frames to predict')
     parser.add_argument('--train_mask', type=float, default=1.0, help='Fraction of coordinates to use (1.0 = full resolution)')
     parser.add_argument('--time_interval', type=float, default=None, help='Time interval in hours (default: 6)')
+    parser.add_argument('--gpus', nargs='+', default=[0], type=int)
     return parser.parse_args()
 
 
@@ -89,6 +90,8 @@ def main():
             args.data_root = cli_args.data_root
         if cli_args.device is not None:
             args.device = cli_args.device
+        if cli_args.gpus is not None:
+            args.gpus = cli_args.gpus
         # if cli_args.high_res:
         #     args.high_res = cli_args.high_res
         if cli_args.output_size is not None:
@@ -97,6 +100,7 @@ def main():
             args.train_mask = cli_args.train_mask
         if cli_args.time_interval is not None:
             args.time_interval = cli_args.time_interval
+        args.prefetch_all = False 
             
         # Set CLI-specific attributes
         # args.high_res = cli_args.high_res
