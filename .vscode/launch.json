@@ -49,13 +49,20 @@
                 "--hash_log2_hashmap_size", "15",
                 "--hash_base_resolution", "16",
                 "--hash_per_level_scale", "2",
+                "--time_interval", "6",
+                "--enc_out_dim", "64",
                 // "--num_workers", "0"
-                "--prefetch_all"
+                // "--model_type", "incepu",
+
+                "--val_time", "2016", "2015",
+                "--prefetch_all",
+                // "--ae", "--aft_seq_length", "0"
+
             ],
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
             "env": {
-                "CUDA_VISIBLE_DEVICES": "1"
+                "CUDA_VISIBLE_DEVICES": "6"
             }
         },
         {
@@ -64,11 +71,10 @@
             "request": "launch",
             "program": "/hub_data1/seunghun/OpenSTL/dump.py",
             "args": [
-                "-ex", "work_dirs/weather_simvp_inr_ode_mulhash/checkpoints/last-v6.ckpt",
-                // "--data_root", "/hub_data3/seunghun/2m_temperature",
-                "--data_root", "/hub_data3/seunghun/era5_data_0p25/datasets/era5/1959-2023_01_10-full_37-1h-0p25deg-chunk-1.zarr",
+                "-ex", "work_dirs/0926_155036_test/checkpoints/last.ckpt",
+                "--data_root", "/hub_data3/seunghun",
                 "--output_size", "128", "256",
-                "--aft_seq_length", "60"
+                "--aft_seq_length", "12"
             ],
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal"

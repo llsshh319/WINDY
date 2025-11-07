@@ -54,7 +54,8 @@ class BaseExperiment(object):
         # Derive in_shape and sensible defaults from a real
         
         start_time = time.time()
-        bx, _ = next(iter(self.data.train_loader))
+        batch = next(iter(self.data.train_loader))
+        bx = batch[0]  # First element is input data
         # bx: (B, T, C, H, W)
         _, T, C, H, W = bx.shape
         self.args.in_shape = [int(T), int(C), int(H), int(W)]

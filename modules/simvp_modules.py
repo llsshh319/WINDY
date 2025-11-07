@@ -73,8 +73,16 @@ class ConvSC(nn.Module):
                                 upsampling=upsampling, padding=padding,
                                 act_norm=act_norm, act_inplace=act_inplace)
 
+        # stride2 = 1
+        # padding2 = (kernel_size - stride2 + 1) // 2
+
+        # self.conv2 = BasicConv2d(C_out, C_out, kernel_size=kernel_size, stride=stride2,
+        #                         upsampling=upsampling, padding=padding2,
+        #                         act_norm=act_norm, act_inplace=act_inplace)
+
     def forward(self, x):
         y = self.conv(x)
+        # y = self.conv2(y)
         return y
 
 

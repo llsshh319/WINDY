@@ -25,7 +25,7 @@ def create_parser():
 
     # dataset parameters
     parser.add_argument('--batch_size', '-b', default=4, type=int, help='Training batch size')
-    parser.add_argument('--val_batch_size', '-vb', default=4, type=int, help='Validation batch size')
+    parser.add_argument('--val_batch_size', '-vb', default=20, type=int, help='Validation batch size')
     parser.add_argument('--num_workers', default=8, type=int)
     parser.add_argument('--data_root', default='/hub_data3/seunghun')
     parser.add_argument('--dataname', '-d', default='weather_all_1_40625', type=str,
@@ -43,7 +43,7 @@ def create_parser():
     parser.add_argument('--drop_last', action='store_true', default=False,
                         help='Whether to drop the last batch in the val data loading')
 
-    parser.add_argument('--pre_seq_length', default=1, type=int, help='Sequence length before prediction')
+    parser.add_argument('--pre_seq_length', default=4, type=int, help='Sequence length before prediction')
     parser.add_argument('--aft_seq_length', default=12, type=int, help='Sequence length after prediction')
     parser.add_argument('--time_interval', type=int, default=1,
                         help='Time interval (in frames) between indices for in/out sequences')
@@ -103,6 +103,9 @@ def create_parser():
     parser.add_argument('--hash_log2_hashmap_size', type=int, default=15)
     parser.add_argument('--hash_base_resolution', type=int, default=16)
     parser.add_argument('--hash_per_level_scale', type=float, default=2.0)
+    # Time encoding
+    parser.add_argument('--use_time_encoding', action='store_true', default=True,
+                        help='Use time-of-day and time-of-year encoding in INR decoder')
 
     # Loss configuration
     parser.add_argument('--rec_loss', type=str, default='mse', choices=['mse', 'l1', 'smoothl1'],
@@ -110,6 +113,8 @@ def create_parser():
     parser.add_argument('--pred_loss', type=str, default='mse', choices=['mse', 'l1', 'smoothl1'],
                         help='Prediction loss type for forecasting tasks')
     # VAE / ODE
+    parser.add_argument('--ae', action='store_true', default=False,
+                        help='Enable AE-style training (reconstruction)')
     parser.add_argument('--vae', action='store_true', default=False,
                         help='Enable VAE-style training (reconstruction + KL)')
     parser.add_argument('--vae_beta', type=float, default=0.0,

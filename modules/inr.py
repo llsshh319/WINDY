@@ -38,6 +38,28 @@ def make_coord_cell(batch_size, h, w, device):
     return coord, cell
 
 
+def encode_time(time_of_day, time_of_year):
+    """Encode time-of-day and time-of-year as 4D sin/cos features.
+    Args:
+        time_of_day: torch.Tensor of shape (...) with values in [0, 23]
+        time_of_year: torch.Tensor of shape (...) with values in [0, 364]
+    Returns:
+        torch.Tensor of shape (..., 4) with [tod_sin, tod_cos, toy_sin, toy_cos]
+    """
+    # Time of day encoding
+    tod_angle = time_of_day * (2.0 * torch.pi / 24.0)
+    tod_sin = torch.sin(tod_angle)
+    tod_cos = torch.cos(tod_angle)
+    
+    # Time of year encoding
+    toy_angle = time_of_year * (2.0 * torch.pi / 365.0)
+    toy_sin = torch.sin(toy_angle)
+    toy_cos = torch.cos(toy_angle)
+    
+    # Stack all 4 features
+    return torch.stack([tod_sin, tod_cos, toy_sin, toy_cos], dim=-1)
+
+
 class MLP(nn.Module):
     def __init__(self, in_dim, out_dim, hidden_list):
         super().__init__()
@@ -178,12 +200,13 @@ class LIIF(nn.Module):
                  coord_encoding: str = 'none', encode_rel_coords: bool = True,
                  hash_num_levels: int = 12, hash_features_per_level: int = 2,
                  hash_log2_hashmap_size: int = 15, hash_base_resolution: int = 16,
-                 hash_per_level_scale: float = 2.0):
+                 hash_per_level_scale: float = 2.0, use_time_encoding: bool = True):
         super().__init__()
         self.cell_decode = cell_decode
         self.local_ensemble = local_ensemble
         self.coord_encoding = str(coord_encoding).lower()
         self.encode_rel_coords = bool(encode_rel_coords)
+        self.use_time_encoding = bool(use_time_encoding)
         # Fourier params
         self.posenc_num_freqs = int(posenc_num_freqs)
         self.posenc_include_input = bool(posenc_include_input)
@@ -204,7 +227,9 @@ class LIIF(nn.Module):
             return 0
 
         coord_feat_dim = _coord_feat_dim() + 2
-        mlp_in = in_dim + coord_feat_dim + (2 if cell_decode else 0)
+        # Add 4 dimensions for time encoding: 2 for time_of_day (sin/cos) + 2 for time_of_year (sin/cos)
+        time_feat_dim = 4 if self.use_time_encoding else 0
+        mlp_in = in_dim + coord_feat_dim + (2 if cell_decode else 0) + time_feat_dim
         self.imnet = MLP(mlp_in, out_dim, hidden_list)
 
         if self.coord_encoding == 'hashgrid':
@@ -218,7 +243,7 @@ class LIIF(nn.Module):
         else:
             self.hash_encoder = None
 
-    def _query(self, feat, coord, cell):
+    def _query(self, feat, coord, cell, time_feat=None):
         B, C, Hp, Wp = feat.shape
         if self.local_ensemble:
             vx_lst, vy_lst = [-1, 1], [-1, 1]
@@ -267,6 +292,10 @@ class LIIF(nn.Module):
                     rel_cell[:, :, 0] *= Hp
                     rel_cell[:, :, 1] *= Wp
                     inp = torch.cat([inp, rel_cell], dim=-1)
+                # Add time encoding if available
+                if self.use_time_encoding and time_feat is not None:
+                    # time_feat: (B, Q, 4) - [tod_sin, tod_cos, toy_sin, toy_cos]
+                    inp = torch.cat([inp, time_feat], dim=-1)
                 bs, q = coord.shape[:2]
                 pred = self.imnet(inp.view(bs * q, -1)).view(bs, q, -1)
                 preds.append(pred)
@@ -282,7 +311,8 @@ class LIIF(nn.Module):
             ret = ret + pred * (area / tot_area).unsqueeze(-1)
         return ret
 
-    def forward(self, feat, output_size, train_mask, coord=None, cell=None, return_img=True, bsize=None):
+    def forward(self, feat, output_size, train_mask, coord=None, cell=None, return_img=True, bsize=None, 
+                time_of_day=None, time_of_year=None):
         B, C, Hp, Wp = feat.shape
         if isinstance(output_size, int):
             H = W = int(output_size)
@@ -290,6 +320,20 @@ class LIIF(nn.Module):
             H, W = int(output_size[0]), int(output_size[1])
         if coord is None or cell is None:
             coord, cell = make_coord_cell(B, H, W, feat.device)
+        
+        # Prepare time encoding if needed
+        time_feat = None
+        if self.use_time_encoding:
+            Q = coord.shape[1]  # H * W
+            if time_of_day is None:
+                time_of_day = torch.zeros(B, device=feat.device)
+            if time_of_year is None:
+                time_of_year = torch.zeros(B, device=feat.device)
+            
+            # Encode time features: (B,) -> (B, 4)
+            time_feat = encode_time(time_of_day, time_of_year)  # (B, 4)
+            time_feat = time_feat.unsqueeze(1).expand(B, Q, 4)  # (B, Q, 4)
+        
         # Randomly subsample coordinates during training to save memory
         masked = False
         if self.training and (train_mask is not None) and (float(train_mask) < 1.0):
@@ -301,6 +345,8 @@ class LIIF(nn.Module):
             mask[idx] = True
             coord = coord[:, mask, :]
             cell = cell[:, mask, :]
+            if time_feat is not None:
+                time_feat = time_feat[:, mask, :]
             masked = True
         # If training and chunk size not provided, default to no chunking; otherwise honor given bsize
         chunk = 0 if (self.training and (bsize is None)) else (int(bsize) if bsize is not None else 65536)
@@ -309,11 +355,12 @@ class LIIF(nn.Module):
             preds, ql = [], 0
             while ql < n:
                 qr = min(ql + chunk, n)
-                preds.append(self._query(feat, coord[:, ql:qr, :], cell[:, ql:qr, :]))
+                time_chunk = time_feat[:, ql:qr, :] if time_feat is not None else None
+                preds.append(self._query(feat, coord[:, ql:qr, :], cell[:, ql:qr, :], time_chunk))
                 ql = qr
             out = torch.cat(preds, dim=1)
         else:
-            out = self._query(feat, coord, cell)
+            out = self._query(feat, coord, cell, time_feat)
         # If masked sampling was used, scatter back to dense map and return mask
         if masked:
             # out: (N, Q, C); broadcast a 1D boolean mask over batch to select target pixels

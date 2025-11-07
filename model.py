@@ -16,6 +16,13 @@ class WINDY_Model(nn.Module):
         self.args = kwargs
         T, C, H, W = in_shape  # T is pre_seq_length
         self.init_T = T
+        
+        # If time encoding is enabled, add 4 channels to input (tod_sin, tod_cos, toy_sin, toy_cos)
+        use_inr_dec = bool(kwargs.get('use_inr_decoder', False))
+        use_time_encoding = bool(kwargs.get('use_time_encoding', False))
+        self.use_time_encoding = use_time_encoding  # Store for forward method
+        if use_time_encoding:
+            C = C + 4  # Add 4 channels for time features
         # allow overriding core depths/widths via kwargs (from argparse)
         hid_S = int(kwargs.get('hid_S', hid_S))
         hid_T = int(kwargs.get('hid_T', hid_T))
@@ -30,23 +37,23 @@ class WINDY_Model(nn.Module):
         # reduce encoder output channels to a small bottleneck (e.g., 4)
         self.enc_out_dim = int(kwargs.get('enc_out_dim', 4))
         self.enc = Encoder(C, hid_S, N_S, spatio_kernel_enc, act_inplace=act_inplace, C_out_last=self.enc_out_dim)
-        use_inr_dec = bool(kwargs.get('use_inr_decoder', False))
         if use_inr_dec:
             # Replace conv decoder with INR (LIIF) upsampler to original resolution
             self.dec = None
             self.inr_dec = LIIF(
                 in_dim=self.enc_out_dim,
                 out_dim=C,
-                hidden_list=kwargs.get('inr_hidden', [256, 256, 256]),
-                posenc_num_freqs=int(kwargs.get('posenc_num_freqs', 0)),
-                posenc_include_input=bool(kwargs.get('posenc_include_input', False)),
-                coord_encoding=str(kwargs.get('coord_encoding', 'none')),
-                encode_rel_coords=bool(kwargs.get('encode_rel_coords', True)),
-                hash_num_levels=int(kwargs.get('hash_num_levels', 12)),
-                hash_features_per_level=int(kwargs.get('hash_features_per_level', 2)),
-                hash_log2_hashmap_size=int(kwargs.get('hash_log2_hashmap_size', 15)),
-                hash_base_resolution=int(kwargs.get('hash_base_resolution', 16)),
-                hash_per_level_scale=float(kwargs.get('hash_per_level_scale', 2.0))
+                hidden_list=kwargs['inr_hidden'],
+                posenc_num_freqs=int(kwargs['posenc_num_freqs']),
+                posenc_include_input=bool(kwargs['posenc_include_input']),
+                coord_encoding=str(kwargs['coord_encoding']),
+                encode_rel_coords=bool(kwargs['encode_rel_coords']),
+                hash_num_levels=int(kwargs['hash_num_levels']),
+                hash_features_per_level=int(kwargs['hash_features_per_level']),
+                hash_log2_hashmap_size=int(kwargs['hash_log2_hashmap_size']),
+                hash_base_resolution=int(kwargs['hash_base_resolution']),
+                hash_per_level_scale=float(kwargs['hash_per_level_scale']),
+                use_time_encoding=bool(kwargs.get('use_time_encoding', False))
             )
         else:
             self.dec = Decoder(self.enc_out_dim, C, N_S, spatio_kernel_dec, act_inplace=act_inplace, C_hid_skip=hid_S)
@@ -62,15 +69,16 @@ class WINDY_Model(nn.Module):
 
         # Optional latent Neural ODE dynamics to roll future steps
         self.use_neuralode = bool(kwargs.get('use_neuralode', False))
+        ode_dt = float(kwargs.get('ode_dt', 1.0))
+        self.ode_dt = ode_dt
         if self.use_neuralode:
             # Use time_interval as step_size for ODE integration
-            time_interval = float(kwargs.get('time_interval', 1.0))
-            print(f"Initializing LatentNeuralODE with step_size (time_interval): {time_interval}")
+            print(f"Initializing LatentNeuralODE with step_size (ode_dt): {ode_dt}")
             self.latent_ode = LatentNeuralODE(in_channels=self.enc_out_dim,
                                               hidden_channels=int(kwargs.get('ode_hidden', 64)),
                                               num_layers=int(kwargs.get('ode_layers', 2)),
                                               method=str(kwargs.get('ode_method', 'rk4')),
-                                              step_size=time_interval)
+                                              step_size=ode_dt)
 
         # VAE components (optional)
         self.vae = bool(kwargs.get('vae', False))
@@ -79,9 +87,37 @@ class WINDY_Model(nn.Module):
             self.mu_head = nn.Conv2d(self.enc_out_dim, self.enc_out_dim, kernel_size=1)
             self.logvar_head = nn.Conv2d(self.enc_out_dim, self.enc_out_dim, kernel_size=1)
 
-    def forward(self, x_raw, output_size=None, aft_seq_length=None):
+    def forward(self, x_raw, output_size=None, aft_seq_length=None, 
+                input_time_of_day=None, input_time_of_year=None, 
+                output_time_of_day=None, output_time_of_year=None):
         B, T, C, H, W = x_raw.shape
+        
+        # Add time information to input as additional channels if time encoding is enabled
+        if getattr(self, 'use_time_encoding', False) or (getattr(self, 'inr_dec', None) is not None and getattr(self.inr_dec, 'use_time_encoding', False)):
+            if input_time_of_day is not None and input_time_of_year is not None:
+                # Encode time information: (B, T) -> (B, T, 4)
+                from modules.inr import encode_time
+                
+                # Encode time features for each timestep
+                time_features = encode_time(input_time_of_day, input_time_of_year)  # (B, T, 4)
+                
+                # Broadcast to spatial dimensions: (B, T, 4, H, W)
+                time_features = time_features.view(B, T, 4, 1, 1).expand(B, T, 4, H, W)
+                
+                # Concatenate with input: (B, T, C+4, H, W)
+                x_raw = torch.cat([x_raw, time_features], dim=2)
+                C = C + 4  # Update channel count
+        
         x = x_raw.view(B*T, C, H, W)
+
+        if aft_seq_length is None:
+            aft_seq_length = self.args['aft_seq_length']
+
+        idx_out = self.args['idx_out']
+        if idx_out is None:
+            idx_out = [(i + 1) * self.ode_dt for i in range(int(aft_seq_length))]
+        if self.args['ae']:
+            idx_out = [0] + idx_out
         
         # Use provided output size or default to input size
         if output_size is not None:
@@ -90,10 +126,6 @@ class WINDY_Model(nn.Module):
             H_out, W_out = H, W
             
         # Use provided aft_seq_length or default from args
-        if aft_seq_length is not None:
-            pred_steps = int(aft_seq_length)
-        else:
-            pred_steps = int(self.args['aft_seq_length'])
 
         embed, skip = self.enc(x)
         _, C_, H_, W_ = embed.shape
@@ -135,9 +167,9 @@ class WINDY_Model(nn.Module):
             # Predict next pred_steps frames given the last latent as initial condition
             z_btchw = dec_in.view(B, T, C_small, H_, W_)
             z0 = z_btchw[:, -1]
-            z_future = self.latent_ode(z0, steps=pred_steps)  # (B, pred_steps, C_small, H_, W_)
-            dec_seq = z_future.reshape(B*pred_steps, C_small, H_, W_)
-            T_out = pred_steps
+            z_future = self.latent_ode(z0, idx_out=idx_out)  # (B, pred_steps, C_small, H_, W_)
+            T_out = len(idx_out)
+            dec_seq = z_future.reshape(B*T_out, C_small, H_, W_)
         else:
             dec_seq = dec_in
             T_out = T
@@ -156,13 +188,61 @@ class WINDY_Model(nn.Module):
                 
                 print(f"Output size: {H_out}x{W_out} ({total_pixels} pixels), using chunk size: {chunk_size}")
                 
-                out = self._process_large_output(dec_seq, H_out, W_out, chunk_size, B, T_out)
+                # Prepare time info for large output processing
+                if self.inr_dec.use_time_encoding:
+                    if output_time_of_day is not None:
+                        if output_time_of_day.dim() == 1:
+                            time_of_day_expanded = output_time_of_day.unsqueeze(1).expand(B, T_out).reshape(B*T_out)
+                        else:
+                            time_of_day_expanded = output_time_of_day.reshape(B*T_out)
+                    else:
+                        time_of_day_expanded = None
+                    
+                    if output_time_of_year is not None:
+                        if output_time_of_year.dim() == 1:
+                            time_of_year_expanded = output_time_of_year.unsqueeze(1).expand(B, T_out).reshape(B*T_out)
+                        else:
+                            time_of_year_expanded = output_time_of_year.reshape(B*T_out)
+                    else:
+                        time_of_year_expanded = None
+                else:
+                    time_of_day_expanded = None
+                    time_of_year_expanded = None
+                
+                out = self._process_large_output(dec_seq, H_out, W_out, chunk_size, B, T_out,
+                                                 time_of_day_expanded, time_of_year_expanded)
             else:
+                # Prepare time info for INR decoder if using time encoding
+                # Expand time info for each timestep in T_out
+                if self.inr_dec.use_time_encoding:
+                    if output_time_of_day is not None:
+                        # output_time_of_day: (B, T_out) or (B,) -> expand to (B*T_out,)
+                        if output_time_of_day.dim() == 1:
+                            time_of_day_expanded = output_time_of_day.unsqueeze(1).expand(B, T_out).reshape(B*T_out)
+                        else:
+                            time_of_day_expanded = output_time_of_day.reshape(B*T_out)
+                    else:
+                        time_of_day_expanded = None
+                    
+                    if output_time_of_year is not None:
+                        # output_time_of_year: (B, T_out) or (B,) -> expand to (B*T_out,)
+                        if output_time_of_year.dim() == 1:
+                            time_of_year_expanded = output_time_of_year.unsqueeze(1).expand(B, T_out).reshape(B*T_out)
+                        else:
+                            time_of_year_expanded = output_time_of_year.reshape(B*T_out)
+                    else:
+                        time_of_year_expanded = None
+                else:
+                    time_of_day_expanded = None
+                    time_of_year_expanded = None
+                
                 out = self.inr_dec(
                     dec_seq,
                     output_size=(H_out, W_out),
                     bsize=chunk_size,
-                    train_mask=float(self.args['train_mask'])
+                    train_mask=float(self.args['train_mask']),
+                    time_of_day=time_of_day_expanded,
+                    time_of_year=time_of_year_expanded
                 )
             if isinstance(out, dict):
                 # out: {'pred': (N,C,H,W), 'mask': (N,1,H,W)} with N=B*T_out
@@ -178,7 +258,8 @@ class WINDY_Model(nn.Module):
         else:
             return Y, kl
 
-    def _process_large_output(self, dec_seq, H_out, W_out, chunk_size, B, T_out):
+    def _process_large_output(self, dec_seq, H_out, W_out, chunk_size, B, T_out, 
+                             time_of_day=None, time_of_year=None):
         """Process very large outputs by dividing into spatial patches."""
         N, C = dec_seq.shape[0], dec_seq.shape[1]
         
@@ -215,7 +296,9 @@ class WINDY_Model(nn.Module):
                     dec_seq,
                     output_size=(patch_h, patch_w),
                     bsize=chunk_size,
-                    train_mask=float(self.args['train_mask'])
+                    train_mask=float(self.args['train_mask']),
+                    time_of_day=time_of_day,
+                    time_of_year=time_of_year
                 )
                 
                 if isinstance(patch_out, dict):

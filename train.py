@@ -8,7 +8,8 @@ from exp import BaseExperiment
 
 if __name__ == '__main__':
     args = create_parser().parse_args()
-
+    import time
+    args.ex_name = time.strftime('%m%d_%H%M%S_') + args.ex_name
     print('>'*35 + ' training ' + '<'*35)
     exp = BaseExperiment(args)
     rank, _ = get_dist_info()

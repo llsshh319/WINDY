@@ -42,16 +42,22 @@ class LatentNeuralODE(nn.Module):
         self.method = method
         self.step_size = step_size
 
-    def forward(self, x0: torch.Tensor, steps: int) -> torch.Tensor:
+    def forward(self, x0: torch.Tensor, idx_out: int) -> torch.Tensor:
         assert odeint is not None, 'torchdiffeq is required for LatentNeuralODE'
         device = x0.device
         # times include initial time 0; we will drop the first state
-        t_end = float(self.step_size * steps)
-        tt = torch.linspace(0.0, t_end, steps + 1, device=device, dtype=x0.dtype)
+        if idx_out[0] != 0:
+            idx_out = [0] + idx_out
+            is_ae = False
+        else:
+            is_ae = True
+        tt = torch.tensor(idx_out, device=device, dtype=x0.dtype)
         x_path = odeint(self.func, y0=x0, t=tt, method=self.method)
+        if not is_ae:
+            x_path = x_path[1:]
         # x_path: (steps+1, B, C, H, W); drop initial state
-        x_future = x_path[1:]
-        x_future = x_future.transpose(0, 1).contiguous()  # (B, steps, C, H, W)
-        return x_future
+        # x_future = x_path[1:]
+        x_path = x_path.transpose(0, 1).contiguous()  # (B, steps, C, H, W)
+        return x_path
 
 

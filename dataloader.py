@@ -92,7 +92,7 @@ class WeatherBenchDataset(Dataset):
     """
 
     def __init__(self, data_root, data_name, training_time,
-                 idx_in, idx_out, step=1, levels=['50'], data_split='5_625',
+                 idx_in, idx_out, time_interval=1, levels=['50'], data_split='5_625',
                  mean=None, std=None,
                  transform_data=None, transform_labels=None, use_augment=False,
                  prefetch_all=False):
@@ -103,7 +103,7 @@ class WeatherBenchDataset(Dataset):
         self.training_time = training_time
         self.idx_in = np.array(idx_in)
         self.idx_out = np.array(idx_out)
-        self.step = step
+        self.time_interval = time_interval
         self.data = None
         self.mean = mean
         self.std = std
@@ -111,7 +111,7 @@ class WeatherBenchDataset(Dataset):
         self.transform_labels = transform_labels
         self.use_augment = use_augment
         self.prefetch_all = prefetch_all
-
+        
         self.time = None
         self.time_size = self.training_time
 
@@ -344,26 +344,25 @@ class WeatherBenchDataset(Dataset):
         data = torch.cat([data_level.permute(1, 0, 2, 3, 4).reshape(-1, F*L, H, W), data_single.permute(1, 0, 2, 3)], dim=1).float()
         labels = torch.cat([labels_level.permute(1, 0, 2, 3, 4).reshape(-1, F*L, H, W), labels_single.permute(1, 0, 2, 3)], dim=1).float()
         labels = labels[:,[65]]
-        # print(data.shape, labels.shape)
-        # if self.use_augment:
-        #     len_data = self.idx_in.shape[0]
-        #     seqs = self._augment_seq(torch.cat([data, labels], dim=0), crop_scale=0.96)
-        #     data = seqs[:len_data, ...]
-        #     labels = seqs[len_data:, ...]
-
-
-
-        # # data_level = torch.tensor(self.data[self.level_vars].isel(time=index+self.idx_in).to_array().to_numpy())
-        # data_single = torch.tensor(self.data[self.single_vars].isel(time=index+self.idx_in).to_array().to_numpy())
-        # # labels_level = torch.tensor(self.data[self.level_vars].isel(time=index+self.idx_out).to_array().to_numpy())
-        # labels_single = torch.tensor(self.data[self.single_vars].isel(time=index+self.idx_out).to_array().to_numpy())
-        # # print(data_single.shape, labels_single.shape)
-
-        # data = data_single.permute(1, 0, 2, 3).float().repeat(1, 10, 1, 1)
-        # labels = labels_single.permute(1, 0, 2, 3).float().repeat(1, 10, 1, 1)
-
         
-        return data, labels
+        # Extract time information from both input and output timestamps
+        import pandas as pd
+        
+        # Input time information
+        input_time_indices = index + self.idx_in
+        input_times = self.data.time.values[input_time_indices]
+        input_times_pd = pd.to_datetime(input_times)
+        input_time_of_day = torch.tensor([t.hour for t in input_times_pd], dtype=torch.float32)
+        input_time_of_year = torch.tensor([t.dayofyear - 1 for t in input_times_pd], dtype=torch.float32)
+        
+        # Output time information
+        output_time_indices = index + self.idx_out
+        output_times = self.data.time.values[output_time_indices]
+        output_times_pd = pd.to_datetime(output_times)
+        output_time_of_day = torch.tensor([t.hour for t in output_times_pd], dtype=torch.float32)
+        output_time_of_year = torch.tensor([t.dayofyear - 1 for t in output_times_pd], dtype=torch.float32)
+        
+        return data, labels, (input_time_of_day, input_time_of_year, output_time_of_day, output_time_of_year)
 
 
 def load_data(batch_size,
@@ -377,7 +376,7 @@ def load_data(batch_size,
               test_time=None,
               idx_in=None,
               idx_out=None,
-              step=1,
+              time_interval=1,
               levels=None,
               distributed=False, use_augment=False, use_prefetcher=False, drop_last=False,
               prefetch_all=False,
@@ -398,23 +397,25 @@ def load_data(batch_size,
     pre = kwargs.get('pre_seq_length', None)
     aft = kwargs.get('aft_seq_length', None)
     if idx_in is None and pre is not None:
-        idx_in = [(-pre + 1 + i) * step for i in range(int(pre))]
+        idx_in = [(-pre + 1 + i) * time_interval for i in range(int(pre))]
     if idx_out is None and aft is not None:
-        idx_out = [step * (i + 1) for i in range(int(aft))]
+        idx_out = [(i + 1) * time_interval for i in range(int(aft))]
+    if kwargs.get('ae', False):
+        idx_out = [0] + idx_out
 
     train_set = WeatherBenchDataset(data_root=weather_dataroot,
                                     data_name=data_name, data_split=data_split,
                                     training_time=train_time,
                                     idx_in=idx_in,
                                     idx_out=idx_out,
-                                    step=step, levels=levels, use_augment=use_augment,
+                                    time_interval=time_interval, levels=levels, use_augment=use_augment,
                                     prefetch_all=prefetch_all)
     vali_set = WeatherBenchDataset(weather_dataroot,
                                     data_name=data_name, data_split=data_split,
                                     training_time=val_time,
                                     idx_in=idx_in,
                                     idx_out=idx_out,
-                                    step=step, levels=levels, use_augment=False,
+                                    time_interval=time_interval, levels=levels, use_augment=False,
                                     mean=train_set.mean,
                                     std=train_set.std,
                                     prefetch_all=prefetch_all)
@@ -423,7 +424,7 @@ def load_data(batch_size,
                                     training_time=test_time,
                                     idx_in=idx_in,
                                     idx_out=idx_out,
-                                    step=step, levels=levels, use_augment=False,
+                                    time_interval=time_interval, levels=levels, use_augment=False,
                                     mean=train_set.mean,
                                     std=train_set.std,
                                     prefetch_all=prefetch_all)
@@ -481,85 +482,4 @@ def get_dataset(dataname, batch_size, val_batch_size, num_workers, data_root, di
 
 
 
-if __name__ == '__main__':
-    import time
-    start_time = time.time()
-    variable_lst = ["u_component_of_wind", "v_component_of_wind", "temperature", "specific_humidity", "geopotential", "2m_temperature", "10m_u_component_of_wind", "10m_v_component_of_wind", "constants"]
-
-    file_list = []
-    for variable in variable_lst:
-        file_list.extend(glob(f"/hub_data3/seunghun/{variable}/*"))
-    dataset = xr.open_mfdataset(
-        file_list,
-        combine="by_coords",
-        chunks={"time": 36},
-        # chunks={"time": 100},
-        # data_vars="minimal", coords="minimal",
-        # compat="override", join="override",
-        # combine_attrs="drop"
-    )
-    dataset = dataset.drop_vars(["lat2d", "lon2d"])
-        
-    lat = dataset["latitude"] if "latitude" in dataset.coords else dataset["lat"]
-    # 위도가 내림차순(90→-90)이면 한 방에 뒤집기
-    if np.all(np.diff(lat.values) < 0):
-        dataset = dataset.isel({lat.name: slice(None, None, -1)})
-
-    level_vars = [name for name, var in dataset.data_vars.items() if "level" in var.dims]
-    single_vars = [name for name, var in dataset.data_vars.items() if "level" not in var.dims]
-
-    index = 0
-    idx_in = np.array([-11, -10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0])
-    idx_out = np.array([1])
-    ## level data shaep = feat, time, level, lat, lon
-    ## single data shaep = feat, time, lat, lon
-    data = dataset
-    print(time.time() - start_time)
-    for i in range(30,40):
-        start_time = time.time()
-        # xda = data.isel(time=slice(0,12)).to_dataarray("variable").transpose("time", "lon", "lat", "variable", "level").to_numpy()
-        # xda = data.isel(time=slice(i*24,i*24+12)).to_dataarray("variable").to_numpy()
-        # print(xda.shape)
-        data_level = torch.tensor(data[level_vars].isel(time=i+idx_in).to_array().to_numpy())
-        data_single = torch.tensor(data[single_vars].isel(time=i+idx_in).to_array().to_numpy())
-        labels_level = torch.tensor(data[level_vars].isel(time=i+idx_out).to_array().to_numpy())
-        labels_single = torch.tensor(data[single_vars].isel(time=i+idx_out).to_array().to_numpy())
-        F, T, L, H, W = data_level.shape
-
-        data_out = torch.cat([data_level.permute(1, 0, 2, 3, 4).reshape(-1, F*L, H, W), data_single.permute(1, 0, 2, 3)], dim=1)
-        labels_out = torch.cat([labels_level.permute(1, 0, 2, 3, 4).reshape(-1, F*L, H, W), labels_single.permute(1, 0, 2, 3)], dim=1)
-        print(data_out.shape, labels_out.shape)
-        print(time.time() - start_time)
 # if __name__ == '__main__':
-#     from openstl.core import metric
-#     data_split=['5_625', '1_40625']
-#     data_name = 't2m'
-#     # data_split=['5_625',]
-#     # data_name = 'mv'
-
-#     for _split in data_split:
-#         step, levels = 24, [150, 500, 850]
-#         dataloader_train, _, dataloader_test = \
-#             load_data(batch_size=128,
-#                     val_batch_size=32,
-#                     data_root='../../data',
-#                     num_workers=4, data_name=data_name,
-#                     data_split=_split,
-#                     train_time=['1979', '2015'],
-#                     val_time=['2016', '2016'],
-#                     test_time=['2017', '2018'],
-#                     idx_in=[-11, -10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0],
-#                     idx_out=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
-#                     step=step, levels=levels, use_augment=True)
-
-#         print(len(dataloader_train), len(dataloader_test))
-#         for item in dataloader_train:
-#             print('train', item[0].shape)
-#             if 'mv' in data_name:
-#                 _, log = metric(item[0].cpu().numpy(), item[1].cpu().numpy(),
-#                                 channel_names=dataloader_train.dataset.data_name, spatial_norm=True)
-#                 print(log)
-#             break
-#         for item in dataloader_test:
-#             print('test', item[0].shape)
-#             break
