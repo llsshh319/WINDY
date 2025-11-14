@@ -112,9 +112,13 @@ def main():
         return
 
     # Force time ranges to match single-year NetCDF if needed
-    args.train_time = ['2015', '2015']
-    args.val_time = ['2016', '2016']
-    args.test_time = ['2017', '2017']
+    args.train_time = ['2015-01-01T00', '2015-01-14T06']
+    args.val_time = ['2016-01-01T00', '2016-01-14T06']
+    # args.test_time = ['2017', '2017']
+    args.test_time = ['2018-07-20T19', '2018-08-17T06']
+    # args.test_time = ['2016-12-31T04', '2017-01-05T00']
+
+
     if "0p25" in args.data_root:
         args.train_time = ['2017-01-01T00', '2017-01-10T06']
         args.val_time = ['2017-01-01T00', '2017-01-10T06']
@@ -140,95 +144,107 @@ def main():
 
     # One batch from test loader
     with torch.no_grad():
-        for loader, split in [(exp.data.test_loader, 'test'), (exp.data.train_loader, 'train')]:
-            bx, by = next(iter(loader))
-            bx = bx.to(device, non_blocking=True)
+        for loader, split in [(exp.data.test_loader, 'test')]:#, (exp.data.train_loader, 'train')]:
+            iter_loader = iter(loader)
+            while True:
+                print(f"loader.dataset.mean, loader.dataset.std: {loader.dataset.mean}, {loader.dataset.std}")
+                bx, by, time = next(iter_loader)
+                time = time.numpy().astype('datetime64[ns]').astype('datetime64[h]')
+                bx = bx.to(device, non_blocking=True)
 
-            # # Forward: use model's internal structure for proper inference
-            # if args.high_res and hasattr(exp.method.model, 'inr_dec') and exp.method.model.inr_dec is not None:
-            #     # High resolution inference using INR decoder
-            #     print(f"High resolution inference: {args.output_size}")
+                # # Forward: use model's internal structure for proper inference
+                # if args.high_res and hasattr(exp.method.model, 'inr_dec') and exp.method.model.inr_dec is not None:
+                #     # High resolution inference using INR decoder
+                #     print(f"High resolution inference: {args.output_size}")
+                    
+                #     with torch.no_grad():
+                #         # Get the model's internal processing
+                #         B, T, C, H, W = bx.shape
+                #         x = bx.view(B*T, C, H, W)
+                        
+                #         # Encoder
+                #         embed, skip = exp.method.model.enc(x)
+                #         _, C_, H_, W_ = embed.shape
+                #         C_small = embed.shape[1]
+                #         z = embed.view(B, T, C_small, H_, W_)
+                        
+                #         # Align runtime T with construction-time T
+                #         if T != exp.method.model.init_T:
+                #             if T < exp.method.model.init_T:
+                #                 pad_n = exp.method.model.init_T - T
+                #                 pad_tail = z[:, -1:].repeat(1, pad_n, 1, 1, 1)
+                #                 z = torch.cat([z, pad_tail], dim=1)
+                #             else:
+                #                 z = z[:, :exp.method.model.init_T]
+                #             T = exp.method.model.init_T
+                        
+                #         # Hidden processing
+                #         hid = exp.method.model.hid(z)
+                #         hid = hid.reshape(B*T, C_small, H_, W_)
+                        
+                #         # Neural ODE prediction if enabled
+                #         if exp.method.model.use_neuralode:
+                #             pred_steps = int(args.aft_seq_length)
+                #             z_btchw = hid.view(B, T, C_small, H_, W_)
+                #             z0 = z_btchw[:, -1]
+                #             z_future = exp.method.model.latent_ode(z0, steps=pred_steps)
+                #             dec_seq = z_future.reshape(B*pred_steps, C_small, H_, W_)
+                #             T_out = pred_steps
+                #         else:
+                #             dec_seq = hid
+                #             T_out = T
+                        
+                #         # INR decoder with custom output size
+                #         out = exp.method.model.inr_dec(
+                #             dec_seq,
+                #             output_size=args.output_size,
+                #             bsize=args.inr_chunk,
+                #             train_mask=1.0  # Full resolution for inference
+                #         )
+                        
+                #         if isinstance(out, dict):
+                #             preds = out['pred'].reshape(B, T_out, -1, args.output_size[0], args.output_size[1])
+                #         else:
+                #             preds = out.reshape(B, T_out, -1, args.output_size[0], args.output_size[1])
+                # else:
                 
-            #     with torch.no_grad():
-            #         # Get the model's internal processing
-            #         B, T, C, H, W = bx.shape
-            #         x = bx.view(B*T, C, H, W)
-                    
-            #         # Encoder
-            #         embed, skip = exp.method.model.enc(x)
-            #         _, C_, H_, W_ = embed.shape
-            #         C_small = embed.shape[1]
-            #         z = embed.view(B, T, C_small, H_, W_)
-                    
-            #         # Align runtime T with construction-time T
-            #         if T != exp.method.model.init_T:
-            #             if T < exp.method.model.init_T:
-            #                 pad_n = exp.method.model.init_T - T
-            #                 pad_tail = z[:, -1:].repeat(1, pad_n, 1, 1, 1)
-            #                 z = torch.cat([z, pad_tail], dim=1)
-            #             else:
-            #                 z = z[:, :exp.method.model.init_T]
-            #             T = exp.method.model.init_T
-                    
-            #         # Hidden processing
-            #         hid = exp.method.model.hid(z)
-            #         hid = hid.reshape(B*T, C_small, H_, W_)
-                    
-            #         # Neural ODE prediction if enabled
-            #         if exp.method.model.use_neuralode:
-            #             pred_steps = int(args.aft_seq_length)
-            #             z_btchw = hid.view(B, T, C_small, H_, W_)
-            #             z0 = z_btchw[:, -1]
-            #             z_future = exp.method.model.latent_ode(z0, steps=pred_steps)
-            #             dec_seq = z_future.reshape(B*pred_steps, C_small, H_, W_)
-            #             T_out = pred_steps
-            #         else:
-            #             dec_seq = hid
-            #             T_out = T
-                    
-            #         # INR decoder with custom output size
-            #         out = exp.method.model.inr_dec(
-            #             dec_seq,
-            #             output_size=args.output_size,
-            #             bsize=args.inr_chunk,
-            #             train_mask=1.0  # Full resolution for inference
-            #         )
-                    
-            #         if isinstance(out, dict):
-            #             preds = out['pred'].reshape(B, T_out, -1, args.output_size[0], args.output_size[1])
-            #         else:
-            #             preds = out.reshape(B, T_out, -1, args.output_size[0], args.output_size[1])
-            # else:
-            
-            
-            # Forward with optional output size and aft_seq_length
-            print(f"Inference: output_size={args.output_size}, aft_seq_length={args.aft_seq_length}")
-            out = exp.method.model(bx, output_size=args.output_size, aft_seq_length=args.aft_seq_length)
-            
-            preds = out[0] if isinstance(out, tuple) else out
+                
+                # Forward with optional output size and aft_seq_length
+                print(f"Inference: output_size={args.output_size}, aft_seq_length={args.aft_seq_length}")
+                out = exp.method.model(bx, output_size=args.output_size, aft_seq_length=args.aft_seq_length)
+                
+                preds = out[0] if isinstance(out, tuple) else out
 
-            # Save
-            save_dir = osp.join('work_dirs', args.ex_name, 'saved')
-            os.makedirs(save_dir, exist_ok=True)
-            
-            # Save inputs
-            np.save(osp.join(save_dir, split+'_inputs.npy'), bx.detach().cpu().numpy())
-            
-            # Save ground-truth future frames for prediction visualization
-            np.save(osp.join(save_dir, split+'_trues.npy'), by.detach().cpu().numpy())
-            
-            # Save predictions
-            if isinstance(preds, dict):
-                # Handle masked output
-                pred_array = preds['pred'].detach().cpu().numpy()
-                np.save(osp.join(save_dir, split+'_preds.npy'), pred_array)
-                if 'mask' in preds:
-                    np.save(osp.join(save_dir, split+'_mask.npy'), preds['mask'].detach().cpu().numpy())
-            else:
-                np.save(osp.join(save_dir, split+'_preds.npy'), preds.detach().cpu().numpy())
-            
-            print(f'Saved to {save_dir}: {list(sorted(os.listdir(save_dir)))}')
-            print(f'Input shape: {bx.shape}, Prediction shape: {preds.shape if not isinstance(preds, dict) else preds["pred"].shape}')
+                # Save
+                save_dir = osp.join('work_dirs', args.ex_name, 'saved')
+                os.makedirs(save_dir, exist_ok=True)
+                
+                split = f"{time[0][0]}_{args.output_size[0]}"
+                # Save inputs
+                def unnorm(data):
+                    return data * loader.dataset.std.item() + loader.dataset.mean.item()
+                np.save(osp.join(save_dir, split+'_inputs.npy'), unnorm(bx.detach().cpu().numpy()))
+                
+                # Save ground-truth future frames for prediction visualization
+                np.save(osp.join(save_dir, split+'_trues.npy'), unnorm(by.detach().cpu().numpy()))
+                np.save(osp.join(save_dir, split+'_time.npy'), time)
+                
+                # Save predictions
+                if isinstance(preds, dict):
+                    # Handle masked output
+                    pred_array = preds['pred'].detach().cpu().numpy()
+                    np.save(osp.join(save_dir, split+'_preds.npy'), unnorm(pred_array))
+                    if 'mask' in preds:
+                        np.save(osp.join(save_dir, split+'_mask.npy'), preds['mask'].detach().cpu().numpy())
+                else:
+                    np.save(osp.join(save_dir, split+'_preds.npy'), unnorm(preds.detach().cpu().numpy()))
+                
+                print(f'Saved to {save_dir}')
+                print(f'Input shape: {bx.shape}, Prediction shape: {preds.shape if not isinstance(preds, dict) else preds["pred"].shape}')
+
+                for i in range(5):
+                    bx, by, time = next(iter_loader)
+                    pass
         
 
 if __name__ == '__main__':

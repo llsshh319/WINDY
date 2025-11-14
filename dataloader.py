@@ -185,6 +185,8 @@ class WeatherBenchDataset(Dataset):
             # # reduce to per-frame (single) timestep
             # dataset = dataset.isel(time=slice(0, 1))
             # self.time_size = 1
+        import datetime
+        self.time = dataset.time.values.astype(int)
         lat = dataset["latitude"] if "latitude" in dataset.coords else dataset["lat"]
         # 위도가 내림차순(90→-90)이면 한 방에 뒤집기
         if np.all(np.diff(lat.values) < 0):
@@ -224,6 +226,7 @@ class WeatherBenchDataset(Dataset):
                     break
         assert arr is not None, f"Variable '{var_key}' not found in dataset. Available: {list(dataset.data_vars.keys())}"
         data = arr.values
+        arr.sel()
 
         mean = data.mean().reshape(1, 1, 1)
         std = data.std().reshape(1, 1, 1)
@@ -259,7 +262,9 @@ class WeatherBenchDataset(Dataset):
             seqs = self._augment_seq(torch.cat([data, labels], dim=0), crop_scale=0.96)
             data = seqs[:len_data, ...]
             labels = seqs[len_data:, ...]
-        return data, labels
+        data_time = self.time[index+self.idx_in]
+        label_time = self.time[index+self.idx_out]
+        return data, labels, np.concatenate([data_time, label_time])
 
 
 def load_data(batch_size,

@@ -52,7 +52,7 @@ class BaseExperiment(object):
         seed_everything(args.seed)
         self.data = self._get_data(dataloaders)
         # Derive in_shape and sensible defaults from a real
-        bx, _ = next(iter(self.data.train_loader))
+        bx, _, _ = next(iter(self.data.train_loader))
         # bx: (B, T, C, H, W)
         _, T, C, H, W = bx.shape
         self.args.in_shape = [int(T), int(C), int(H), int(W)]
