@@ -106,6 +106,14 @@ def create_parser():
     # Time encoding
     parser.add_argument('--use_time_encoding', action='store_true', default=True,
                         help='Use time-of-day and time-of-year encoding in INR decoder')
+    
+    # Constant data for INR decoder
+    parser.add_argument('--constant_data_path', type=str, default='/hub_data2/seunghun/constant_1.40625.grib',
+                        help='Path to constant variables grib file for INR decoder')
+    parser.add_argument('--use_constant_data', action='store_true', default=False,
+                        help='Use constant variables (orography, land-sea mask, etc.) in INR decoder')
+    parser.add_argument('--constant_mlp_out_dim', type=int, default=16,
+                        help='Output dimension of constant encoder MLP (n_const -> 64 -> 64 -> out_dim)')
 
     # Loss configuration
     parser.add_argument('--rec_loss', type=str, default='mse', choices=['mse', 'l1', 'smoothl1'],

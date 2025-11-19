@@ -200,13 +200,16 @@ class LIIF(nn.Module):
                  coord_encoding: str = 'none', encode_rel_coords: bool = True,
                  hash_num_levels: int = 12, hash_features_per_level: int = 2,
                  hash_log2_hashmap_size: int = 15, hash_base_resolution: int = 16,
-                 hash_per_level_scale: float = 2.0, use_time_encoding: bool = True):
+                 hash_per_level_scale: float = 2.0, use_time_encoding: bool = True,
+                 constant_mlp_out_dim: int = 16):
         super().__init__()
         self.cell_decode = cell_decode
         self.local_ensemble = local_ensemble
         self.coord_encoding = str(coord_encoding).lower()
         self.encode_rel_coords = bool(encode_rel_coords)
         self.use_time_encoding = bool(use_time_encoding)
+        self.constant_mlp_out_dim = int(constant_mlp_out_dim)
+        
         # Fourier params
         self.posenc_num_freqs = int(posenc_num_freqs)
         self.posenc_include_input = bool(posenc_include_input)
@@ -229,8 +232,14 @@ class LIIF(nn.Module):
         coord_feat_dim = _coord_feat_dim() + 2
         # Add 4 dimensions for time encoding: 2 for time_of_day (sin/cos) + 2 for time_of_year (sin/cos)
         time_feat_dim = 4 if self.use_time_encoding else 0
-        mlp_in = in_dim + coord_feat_dim + (2 if cell_decode else 0) + time_feat_dim
+        # Main MLP input includes constant_mlp_out_dim for encoded constant features
+        mlp_in = in_dim + coord_feat_dim + (2 if cell_decode else 0) + time_feat_dim + self.constant_mlp_out_dim
         self.imnet = MLP(mlp_in, out_dim, hidden_list)
+        self.mlp_base_dim = mlp_in - self.constant_mlp_out_dim  # Base dimension without constants
+        
+        # Constant encoder MLP (will be initialized when we know the number of constants)
+        self.constant_mlp = None
+        self.constant_dim = 0  # Will be set when constant data is first provided
 
         if self.coord_encoding == 'hashgrid':
             self.hash_encoder = HashGridEncoder2D(
@@ -243,7 +252,7 @@ class LIIF(nn.Module):
         else:
             self.hash_encoder = None
 
-    def _query(self, feat, coord, cell, time_feat=None):
+    def _query(self, feat, coord, cell, time_feat=None, constant_data=None):
         B, C, Hp, Wp = feat.shape
         if self.local_ensemble:
             vx_lst, vy_lst = [-1, 1], [-1, 1]
@@ -257,6 +266,16 @@ class LIIF(nn.Module):
         # precompute feature grid coords in [-1,1]
         feat_coord = make_coord((Hp, Wp), flatten=False).to(feat.device)
         feat_coord = feat_coord.permute(2, 0, 1).unsqueeze(0).expand(B, 2, Hp, Wp)
+        
+        # Prepare constant data if available
+        # constant_data: (n_const, H_const, W_const)
+        constant_feat = None
+        if constant_data is not None:
+            # Resize constant data to match output resolution if needed
+            # and sample at query coordinates
+            n_const, H_const, W_const = constant_data.shape
+            # Expand to batch size: (1, n_const, H_const, W_const) -> (B, n_const, H_const, W_const)
+            const_expanded = constant_data.unsqueeze(0).expand(B, -1, -1, -1)
 
         preds, areas = [], []
         for vx in vx_lst:
@@ -296,7 +315,34 @@ class LIIF(nn.Module):
                 if self.use_time_encoding and time_feat is not None:
                     # time_feat: (B, Q, 4) - [tod_sin, tod_cos, toy_sin, toy_cos]
                     inp = torch.cat([inp, time_feat], dim=-1)
+                
+                # Get batch size and query size early
                 bs, q = coord.shape[:2]
+                
+                # Add encoded constant features
+                if constant_data is not None and self.constant_mlp is not None:
+                    # Sample constant data at query coordinates
+                    # coord_: (B, Q, 2) in [-1, 1]
+                    # const_expanded: (B, n_const, H_const, W_const)
+                    # grid_sample expects (B, H, W, 2) where last dim is (x, y) in [-1, 1]
+                    coord_for_sample = coord_.flip(-1).unsqueeze(1)  # (B, 1, Q, 2) with (x, y)
+                    const_sampled = F.grid_sample(
+                        const_expanded, 
+                        coord_for_sample, 
+                        mode='bilinear', 
+                        align_corners=False
+                    )  # (B, n_const, 1, Q)
+                    const_sampled = const_sampled.squeeze(2).permute(0, 2, 1).contiguous()  # (B, Q, n_const)
+                    
+                    # Encode constant features through MLP: (B, Q, n_const) -> (B*Q, n_const) -> (B*Q, 16) -> (B, Q, 16)
+                    const_encoded = self.constant_mlp(const_sampled.view(bs * q, -1)).view(bs, q, self.constant_mlp_out_dim)
+                    inp = torch.cat([inp, const_encoded], dim=-1)
+                else:
+                    # No constant data, use zero padding for constant features
+                    const_zeros = torch.zeros(bs, q, self.constant_mlp_out_dim, 
+                                             device=inp.device, dtype=inp.dtype)
+                    inp = torch.cat([inp, const_zeros], dim=-1)
+                
                 pred = self.imnet(inp.view(bs * q, -1)).view(bs, q, -1)
                 preds.append(pred)
                 area = (rel_coord[:, :, 0].abs() * rel_coord[:, :, 1].abs()) + 1e-9
@@ -312,7 +358,7 @@ class LIIF(nn.Module):
         return ret
 
     def forward(self, feat, output_size, train_mask, coord=None, cell=None, return_img=True, bsize=None, 
-                time_of_day=None, time_of_year=None):
+                time_of_day=None, time_of_year=None, constant_data=None):
         B, C, Hp, Wp = feat.shape
         if isinstance(output_size, int):
             H = W = int(output_size)
@@ -333,6 +379,15 @@ class LIIF(nn.Module):
             # Encode time features: (B,) -> (B, 4)
             time_feat = encode_time(time_of_day, time_of_year)  # (B, 4)
             time_feat = time_feat.unsqueeze(1).expand(B, Q, 4)  # (B, Q, 4)
+        
+        # Initialize constant encoder MLP if needed (only if not already initialized in __init__)
+        if constant_data is not None and self.constant_mlp is None:
+            n_const = constant_data.shape[0]
+            print(f"Initializing constant encoder MLP in forward: {n_const} -> 64 -> 64 -> {self.constant_mlp_out_dim}")
+            self.constant_dim = n_const
+            # Create 3-layer MLP for constant encoding: n_const -> 64 -> 64 -> constant_mlp_out_dim
+            self.constant_mlp = MLP(n_const, self.constant_mlp_out_dim, [64, 64])
+            self.constant_mlp.to(feat.device)
         
         # Randomly subsample coordinates during training to save memory
         masked = False
@@ -356,11 +411,11 @@ class LIIF(nn.Module):
             while ql < n:
                 qr = min(ql + chunk, n)
                 time_chunk = time_feat[:, ql:qr, :] if time_feat is not None else None
-                preds.append(self._query(feat, coord[:, ql:qr, :], cell[:, ql:qr, :], time_chunk))
+                preds.append(self._query(feat, coord[:, ql:qr, :], cell[:, ql:qr, :], time_chunk, constant_data))
                 ql = qr
             out = torch.cat(preds, dim=1)
         else:
-            out = self._query(feat, coord, cell, time_feat)
+            out = self._query(feat, coord, cell, time_feat, constant_data)
         # If masked sampling was used, scatter back to dense map and return mask
         if masked:
             # out: (N, Q, C); broadcast a 1D boolean mask over batch to select target pixels
