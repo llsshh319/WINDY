@@ -55,7 +55,9 @@ class WINDY_Model(nn.Module):
                 hash_base_resolution=int(kwargs['hash_base_resolution']),
                 hash_per_level_scale=float(kwargs['hash_per_level_scale']),
                 use_time_encoding=bool(kwargs.get('use_time_encoding', False)),
-                constant_mlp_out_dim=int(kwargs.get('constant_mlp_out_dim', 16))
+                constant_mlp_out_dim=int(kwargs.get('constant_mlp_out_dim', 32)),
+                inr_coord_noise=bool(kwargs.get('inr_coord_noise', True)),
+                coord_noise_scale=float(kwargs.get('inr_coord_noise_scale', 0.3))
             )
         else:
             self.dec = Decoder(self.enc_out_dim, C, N_S, spatio_kernel_dec, act_inplace=act_inplace, C_hid_skip=hid_S)
@@ -90,20 +92,21 @@ class WINDY_Model(nn.Module):
             self.logvar_head = nn.Conv2d(self.enc_out_dim, self.enc_out_dim, kernel_size=1)
         
         # Load constant data for INR decoder
+        # Note: constant_data is NOT registered as buffer to allow flexible resolution changes
         self.constant_data = None
+        self.constant_path = None
         use_const = bool(kwargs.get('use_constant_data', True))
         if use_inr_dec and use_const:
             from dataloader import load_constant_data
-            const_path = str(kwargs.get('constant_data_path', '/hub_data2/seunghun/constant_1.40625.grib'))
+            const_path = str(kwargs.get('constant_data_path', '/hub_data2/seunghun/constant_0.25.grib'))
+            self.constant_path = const_path  # Store path for later reloading
             self.constant_data = load_constant_data(const_path)
             if self.constant_data is not None:
-                # Register as buffer so it moves with model to device
-                self.register_buffer('constant_buffer', self.constant_data)
-                print(f"Constant data registered for INR decoder: {self.constant_data.shape}")
+                print(f"Constant data loaded for INR decoder: {self.constant_data.shape}")
                 
                 # Initialize constant_mlp immediately to avoid state_dict loading issues
                 n_const = self.constant_data.shape[0]
-                constant_mlp_out_dim = int(kwargs.get('constant_mlp_out_dim', 16))
+                constant_mlp_out_dim = int(kwargs.get('constant_mlp_out_dim', 32))
                 print(f"Initializing constant encoder MLP: {n_const} -> 64 -> 64 -> {constant_mlp_out_dim}")
                 from modules.inr import MLP
                 self.inr_dec.constant_mlp = MLP(n_const, constant_mlp_out_dim, [64, 64])
@@ -260,6 +263,11 @@ class WINDY_Model(nn.Module):
                     time_of_day_expanded = None
                     time_of_year_expanded = None
                 
+                # Move constant_data to device if needed
+                const_data = None
+                if self.constant_data is not None:
+                    const_data = self.constant_data.to(dec_seq.device)
+                
                 out = self.inr_dec(
                     dec_seq,
                     output_size=(H_out, W_out),
@@ -267,7 +275,7 @@ class WINDY_Model(nn.Module):
                     train_mask=float(self.args['train_mask']),
                     time_of_day=time_of_day_expanded,
                     time_of_year=time_of_year_expanded,
-                    constant_data=self.constant_buffer if hasattr(self, 'constant_buffer') else None
+                    constant_data=const_data
                 )
             if isinstance(out, dict):
                 # out: {'pred': (N,C,H,W), 'mask': (N,1,H,W)} with N=B*T_out
@@ -317,6 +325,11 @@ class WINDY_Model(nn.Module):
                 patch_w = w_end - w_start
                 
                 # Process this patch
+                # Move constant_data to device if needed
+                const_data = None
+                if self.constant_data is not None:
+                    const_data = self.constant_data.to(dec_seq.device)
+                
                 patch_out = self.inr_dec(
                     dec_seq,
                     output_size=(patch_h, patch_w),
@@ -324,7 +337,7 @@ class WINDY_Model(nn.Module):
                     train_mask=float(self.args['train_mask']),
                     time_of_day=time_of_day,
                     time_of_year=time_of_year,
-                    constant_data=self.constant_buffer if hasattr(self, 'constant_buffer') else None
+                    constant_data=const_data
                 )
                 
                 if isinstance(patch_out, dict):

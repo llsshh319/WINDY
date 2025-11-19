@@ -201,7 +201,8 @@ class LIIF(nn.Module):
                  hash_num_levels: int = 12, hash_features_per_level: int = 2,
                  hash_log2_hashmap_size: int = 15, hash_base_resolution: int = 16,
                  hash_per_level_scale: float = 2.0, use_time_encoding: bool = True,
-                 constant_mlp_out_dim: int = 16):
+                 constant_mlp_out_dim: int = 32, inr_coord_noise: bool = True,
+                 coord_noise_scale: float = 0.3):
         super().__init__()
         self.cell_decode = cell_decode
         self.local_ensemble = local_ensemble
@@ -209,6 +210,8 @@ class LIIF(nn.Module):
         self.encode_rel_coords = bool(encode_rel_coords)
         self.use_time_encoding = bool(use_time_encoding)
         self.constant_mlp_out_dim = int(constant_mlp_out_dim)
+        self.inr_coord_noise = bool(inr_coord_noise)
+        self.coord_noise_scale = float(coord_noise_scale)
         
         # Fourier params
         self.posenc_num_freqs = int(posenc_num_freqs)
@@ -276,20 +279,39 @@ class LIIF(nn.Module):
             n_const, H_const, W_const = constant_data.shape
             # Expand to batch size: (1, n_const, H_const, W_const) -> (B, n_const, H_const, W_const)
             const_expanded = constant_data.unsqueeze(0).expand(B, -1, -1, -1)
+        
+        # Create noisy coordinates for training (but keep clean coords for constant sampling)
+        coord_noisy = coord.clone()
+        if self.training and self.inr_coord_noise:
+            # Add small noise to coordinates during training for regularization
+            # Noise scale: smaller than 1/(4*resolution) in normalized [-1,1] space
+            # Noise in [-1,1] space: max noise = 2/(4*res) = 0.5/res
+            # Use configurable noise scale: noise_scale = coord_noise_scale / resolution
+            # Estimate resolution from number of query points
+            # Q = coord.shape[1]
+            # estimated_res = int(Q ** 0.5)  # Approximate resolution
+            noise_scale = self.coord_noise_scale / 256
+            noise = torch.randn_like(coord_noisy) * noise_scale
+            coord_noisy = coord_noisy + noise
+            # Clamp to valid range
+            coord_noisy = coord_noisy.clamp(-1 + 1e-6, 1 - 1e-6)
 
         preds, areas = [], []
         for vx in vx_lst:
             for vy in vy_lst:
-                coord_ = coord.clone()
-                coord_[:, :, 0] = (coord_[:, :, 0] + vx * rx + eps_shift).clamp(-1 + 1e-6, 1 - 1e-6)
-                coord_[:, :, 1] = (coord_[:, :, 1] + vy * ry + eps_shift).clamp(-1 + 1e-6, 1 - 1e-6)
-                # # sample nearest features and positions
-                # q_feat = F.grid_sample(feat, coord_.flip(-1).unsqueeze(1), mode='nearest', align_corners=False)[:, :, 0, :].permute(0, 2, 1)
-                # q_coord = F.grid_sample(feat_coord, coord_.flip(-1).unsqueeze(1), mode='nearest', align_corners=False)[:, :, 0, :].permute(0, 2, 1)
+                # Clean coordinates for constant sampling (no noise)
+                coord_clean = coord.clone()
+                coord_clean[:, :, 0] = (coord_clean[:, :, 0] + vx * rx + eps_shift).clamp(-1 + 1e-6, 1 - 1e-6)
+                coord_clean[:, :, 1] = (coord_clean[:, :, 1] + vy * ry + eps_shift).clamp(-1 + 1e-6, 1 - 1e-6)
                 
-                # sample features and positions using bilinear interpolation
-                q_feat = F.grid_sample(feat, coord_.flip(-1).unsqueeze(1), mode='bilinear', align_corners=False)[:, :, 0, :].permute(0, 2, 1)
-                q_coord = F.grid_sample(feat_coord, coord_.flip(-1).unsqueeze(1), mode='bilinear', align_corners=False)[:, :, 0, :].permute(0, 2, 1)
+                # Noisy coordinates for feature sampling (with noise during training)
+                coord_noisy_ = coord_noisy.clone()
+                coord_noisy_[:, :, 0] = (coord_noisy_[:, :, 0] + vx * rx + eps_shift).clamp(-1 + 1e-6, 1 - 1e-6)
+                coord_noisy_[:, :, 1] = (coord_noisy_[:, :, 1] + vy * ry + eps_shift).clamp(-1 + 1e-6, 1 - 1e-6)
+                
+                # Sample features and positions using noisy coordinates
+                q_feat = F.grid_sample(feat, coord_noisy_.flip(-1).unsqueeze(1), mode='bilinear', align_corners=False)[:, :, 0, :].permute(0, 2, 1)
+                q_coord = F.grid_sample(feat_coord, coord_noisy_.flip(-1).unsqueeze(1), mode='bilinear', align_corners=False)[:, :, 0, :].permute(0, 2, 1)
                 rel_coord = coord - q_coord
                 rel_coord[:, :, 0] *= Hp
                 rel_coord[:, :, 1] *= Wp
@@ -319,13 +341,13 @@ class LIIF(nn.Module):
                 # Get batch size and query size early
                 bs, q = coord.shape[:2]
                 
-                # Add encoded constant features
+                # Add encoded constant features (use CLEAN coordinates without noise)
                 if constant_data is not None and self.constant_mlp is not None:
-                    # Sample constant data at query coordinates
-                    # coord_: (B, Q, 2) in [-1, 1]
+                    # Sample constant data at CLEAN query coordinates (no noise)
+                    # coord_clean: (B, Q, 2) in [-1, 1] - no training noise
                     # const_expanded: (B, n_const, H_const, W_const)
                     # grid_sample expects (B, H, W, 2) where last dim is (x, y) in [-1, 1]
-                    coord_for_sample = coord_.flip(-1).unsqueeze(1)  # (B, 1, Q, 2) with (x, y)
+                    coord_for_sample = coord_clean.flip(-1).unsqueeze(1)  # (B, 1, Q, 2) with (x, y)
                     const_sampled = F.grid_sample(
                         const_expanded, 
                         coord_for_sample, 
@@ -334,11 +356,11 @@ class LIIF(nn.Module):
                     )  # (B, n_const, 1, Q)
                     const_sampled = const_sampled.squeeze(2).permute(0, 2, 1).contiguous()  # (B, Q, n_const)
                     
-                    # Encode constant features through MLP: (B, Q, n_const) -> (B*Q, n_const) -> (B*Q, 16) -> (B, Q, 16)
-                    const_encoded = self.constant_mlp(const_sampled.view(bs * q, -1)).view(bs, q, self.constant_mlp_out_dim)
+                    # Encode constant features through MLP: (B, Q, n_const) -> (B, Q, 16)
+                    const_encoded = self.constant_mlp(const_sampled)
                     inp = torch.cat([inp, const_encoded], dim=-1)
                 else:
-                    # No constant data, use zero padding for constant features
+                    # No constant data, use zero padding
                     const_zeros = torch.zeros(bs, q, self.constant_mlp_out_dim, 
                                              device=inp.device, dtype=inp.dtype)
                     inp = torch.cat([inp, const_zeros], dim=-1)

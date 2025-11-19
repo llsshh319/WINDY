@@ -45,17 +45,15 @@
         },
 
         {
-            "name": "Python: Train Weather SimVP INR ODE",
+            "name": "Python: Dump Weather SimVP INR ODE Hash Custom Output",
             "type": "debugpy",
             "request": "launch",
-            "program": "/hub_data1/seunghun/OpenSTL/tools/train.py",
+            "program": "dump.py",
             "args": [
-                "-d", "weather_t2m_1_40625",
-                "-c", "/hub_data1/seunghun/OpenSTL/configs/weather/SimVP_INR_ODE.py",
-                "--ex_name", "weather_simvp_inr_ode",
-                "--gpus", "0",
-                "--data_root", "/hub_data3/seunghun/2m_temperature/2m_temperature_2010_1.40625deg.nc",
-                "--batch_size", "2"
+                "-ex", "work_dirs/1118_191116_test/checkpoints/last.ckpt",
+                "--data_root", "/hub_data3/seunghun",
+                "--output_size", "512", "1024",
+                "--aft_seq_length", "12"
             ],
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal"

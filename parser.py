@@ -108,12 +108,16 @@ def create_parser():
                         help='Use time-of-day and time-of-year encoding in INR decoder')
     
     # Constant data for INR decoder
-    parser.add_argument('--constant_data_path', type=str, default='/hub_data2/seunghun/constant_1.40625.grib',
-                        help='Path to constant variables grib file for INR decoder')
+    parser.add_argument('--constant_data_path', type=str, default='/hub_data2/seunghun/constant_0.25.grib',
+                        help='Path to constant variables grib file for INR decoder (use high-res for flexibility)')
     parser.add_argument('--use_constant_data', action='store_true', default=False,
                         help='Use constant variables (orography, land-sea mask, etc.) in INR decoder')
-    parser.add_argument('--constant_mlp_out_dim', type=int, default=16,
+    parser.add_argument('--constant_mlp_out_dim', type=int, default=32,
                         help='Output dimension of constant encoder MLP (n_const -> 64 -> 64 -> out_dim)')
+    parser.add_argument('--inr_coord_noise', action='store_true', default=True,
+                        help='Add small coordinate noise during training for INR decoder regularization')
+    parser.add_argument('--inr_coord_noise_scale', type=float, default=0.3,
+                        help='Scale factor for coordinate noise (noise_scale = scale / resolution). Default: 0.3')
 
     # Loss configuration
     parser.add_argument('--rec_loss', type=str, default='mse', choices=['mse', 'l1', 'smoothl1'],

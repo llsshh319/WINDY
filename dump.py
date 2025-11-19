@@ -105,6 +105,7 @@ def main():
         args.aft_seq_length = cli_args.aft_seq_length if cli_args.aft_seq_length is not None else args.aft_seq_length
         args.train_mask = cli_args.train_mask
         args.time_interval = cli_args.time_interval if cli_args.time_interval is not None else args.time_interval
+        args.constant_data_path = "/hub_data2/seunghun/constant_0.25.grib"
         
         print(f"Using time_interval: {args.time_interval}")
         print(f"Using use_time_encoding: {args.use_time_encoding}")
@@ -134,7 +135,11 @@ def main():
     # Load model state (use the same checkpoint path as before)
     # try:
     state = torch.load(ckpt_path, map_location=device)
-    exp.method.load_state_dict(state['state_dict'], strict=True)
+    # Remove constant_buffer from state_dict if present (allows resolution changes)
+    if 'model.constant_buffer' in state['state_dict']:
+        print("Removing constant_buffer from checkpoint (will be reloaded at current resolution)")
+        del state['state_dict']['model.constant_buffer']
+    exp.method.load_state_dict(state['state_dict'], strict=False)
     print("Model loaded successfully")
     # except Exception as e:
     #     print(f"Warning: Could not load checkpoint due to architecture mismatch: {e}")

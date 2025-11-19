@@ -19,7 +19,7 @@ d2r = np.pi / 180
 # Global constant data cache
 _constant_data = None
 
-def load_constant_data(constant_path="/hub_data2/seunghun/constant_1.40625.grib", force_reload=False):
+def load_constant_data(constant_path="/hub_data2/seunghun/constant_0.25.grib", force_reload=False, target_resolution=None):
     """Load ALL constant variables from grib file and normalize them.
     Returns a torch tensor of shape (n_vars, H, W) with normalized constant fields.
     
@@ -29,8 +29,12 @@ def load_constant_data(constant_path="/hub_data2/seunghun/constant_1.40625.grib"
     Args:
         constant_path: Path to the constant variables grib file
         force_reload: If True, reload even if already cached
+        target_resolution: If specified (H, W), resize constants to this resolution using interpolation.
+                          This is useful when dumping at higher resolution than training.
     """
     global _constant_data
+    # Cache key includes target resolution
+    cache_key = (constant_path, target_resolution)
     if _constant_data is not None and not force_reload:
         return _constant_data
     
@@ -86,6 +90,24 @@ def load_constant_data(constant_path="/hub_data2/seunghun/constant_1.40625.grib"
         #     print(f"  {name}: mean={mean:.4f}, std={std:.4f}, range=[{var.min():.4f}, {var.max():.4f}]")
         
         constant_tensor = torch.tensor(normalized_array, dtype=torch.float32)
+        
+        # Resize to target resolution if specified
+        if target_resolution is not None:
+            H_target, W_target = target_resolution
+            H_orig, W_orig = constant_tensor.shape[1], constant_tensor.shape[2]
+            if (H_target, W_target) != (H_orig, W_orig):
+                print(f"Resizing constant data from {H_orig}x{W_orig} to {H_target}x{W_target}")
+                # Add batch dimension for interpolate: (n_vars, H, W) -> (1, n_vars, H, W)
+                constant_tensor = constant_tensor.unsqueeze(0)
+                constant_tensor = F.interpolate(
+                    constant_tensor, 
+                    size=(H_target, W_target), 
+                    mode='bilinear', 
+                    align_corners=False
+                )
+                # Remove batch dimension: (1, n_vars, H, W) -> (n_vars, H, W)
+                constant_tensor = constant_tensor.squeeze(0)
+        
         _constant_data = constant_tensor
         print(f"Loaded and normalized {len(constant_vars)} constant variables for INR decoder: {var_names}")
         print(f"Constant data shape: {constant_tensor.shape}")
