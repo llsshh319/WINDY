@@ -12,6 +12,37 @@
             "program": "${file}",
             "console": "integratedTerminal"
         },
+        {
+            "name": "Python: Train Weather SimVP INR ODE Hash Custom",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "train.py",
+            "args": [
+                "-d", "weather_t2m_1_40625",
+                "--ex_name", "test",
+                "--gpus", "0",
+                "--wandb_project", "OpenSTL",
+                "--data_root", "/hub_data3/seunghun",
+                "--coord_encoding", "hashgrid",
+                "--batch_size", "5",
+                "--train_mask", "0.1",
+                "--hash_num_levels", "5",
+                "--hash_features_per_level", "2",
+                "--hash_log2_hashmap_size", "15",
+                "--hash_base_resolution", "16",
+                "--hash_per_level_scale", "2",
+                "--prefetch_all",
+                "--time_interval", "6",
+                "--enc_out_dim", "128",
+                "--pre_seq_length", "4",
+                "--use_constant_data"
+            ],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "env": {
+                "CUDA_VISIBLE_DEVICES": "1"
+            }
+        },
 
         {
             "name": "Python: Train Weather SimVP INR ODE",

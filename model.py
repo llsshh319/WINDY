@@ -1,5 +1,6 @@
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 from modules.simvp_modules import (ConvSC, ConvNeXtSubBlock, ConvMixerSubBlock, GASubBlock, gInception_ST,
                              HorNetSubBlock, MLPMixerSubBlock, MogaSubBlock, PoolFormerSubBlock,
@@ -53,7 +54,8 @@ class WINDY_Model(nn.Module):
                 hash_log2_hashmap_size=int(kwargs['hash_log2_hashmap_size']),
                 hash_base_resolution=int(kwargs['hash_base_resolution']),
                 hash_per_level_scale=float(kwargs['hash_per_level_scale']),
-                use_time_encoding=bool(kwargs.get('use_time_encoding', False))
+                use_time_encoding=bool(kwargs.get('use_time_encoding', False)),
+                constant_mlp_out_dim=int(kwargs.get('constant_mlp_out_dim', 16))
             )
         else:
             self.dec = Decoder(self.enc_out_dim, C, N_S, spatio_kernel_dec, act_inplace=act_inplace, C_hid_skip=hid_S)
@@ -86,6 +88,28 @@ class WINDY_Model(nn.Module):
             # Map reduced latent feature maps (enc_out_dim) to mean and log-variance
             self.mu_head = nn.Conv2d(self.enc_out_dim, self.enc_out_dim, kernel_size=1)
             self.logvar_head = nn.Conv2d(self.enc_out_dim, self.enc_out_dim, kernel_size=1)
+        
+        # Load constant data for INR decoder
+        self.constant_data = None
+        use_const = bool(kwargs.get('use_constant_data', True))
+        if use_inr_dec and use_const:
+            from dataloader import load_constant_data
+            const_path = str(kwargs.get('constant_data_path', '/hub_data2/seunghun/constant_1.40625.grib'))
+            self.constant_data = load_constant_data(const_path)
+            if self.constant_data is not None:
+                # Register as buffer so it moves with model to device
+                self.register_buffer('constant_buffer', self.constant_data)
+                print(f"Constant data registered for INR decoder: {self.constant_data.shape}")
+                
+                # Initialize constant_mlp immediately to avoid state_dict loading issues
+                n_const = self.constant_data.shape[0]
+                constant_mlp_out_dim = int(kwargs.get('constant_mlp_out_dim', 16))
+                print(f"Initializing constant encoder MLP: {n_const} -> 64 -> 64 -> {constant_mlp_out_dim}")
+                from modules.inr import MLP
+                self.inr_dec.constant_mlp = MLP(n_const, constant_mlp_out_dim, [64, 64])
+                self.inr_dec.constant_dim = n_const
+            else:
+                print("Warning: Constant data could not be loaded, INR decoder will work without it")
 
     def forward(self, x_raw, output_size=None, aft_seq_length=None, 
                 input_time_of_day=None, input_time_of_year=None, 
@@ -162,7 +186,7 @@ class WINDY_Model(nn.Module):
             dec_in = hid_sampled    
         else:
             dec_in = hid
-
+ 
         if self.use_neuralode:
             # Predict next pred_steps frames given the last latent as initial condition
             z_btchw = dec_in.view(B, T, C_small, H_, W_)
@@ -242,7 +266,8 @@ class WINDY_Model(nn.Module):
                     bsize=chunk_size,
                     train_mask=float(self.args['train_mask']),
                     time_of_day=time_of_day_expanded,
-                    time_of_year=time_of_year_expanded
+                    time_of_year=time_of_year_expanded,
+                    constant_data=self.constant_buffer if hasattr(self, 'constant_buffer') else None
                 )
             if isinstance(out, dict):
                 # out: {'pred': (N,C,H,W), 'mask': (N,1,H,W)} with N=B*T_out
@@ -298,7 +323,8 @@ class WINDY_Model(nn.Module):
                     bsize=chunk_size,
                     train_mask=float(self.args['train_mask']),
                     time_of_day=time_of_day,
-                    time_of_year=time_of_year
+                    time_of_year=time_of_year,
+                    constant_data=self.constant_buffer if hasattr(self, 'constant_buffer') else None
                 )
                 
                 if isinstance(patch_out, dict):

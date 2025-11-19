@@ -16,6 +16,86 @@ from glob import glob
 
 d2r = np.pi / 180
 
+# Global constant data cache
+_constant_data = None
+
+def load_constant_data(constant_path="/hub_data2/seunghun/constant_1.40625.grib", force_reload=False):
+    """Load ALL constant variables from grib file and normalize them.
+    Returns a torch tensor of shape (n_vars, H, W) with normalized constant fields.
+    
+    These constants are used exclusively in the INR decoder.
+    The main dataloader no longer loads constants.
+    
+    Args:
+        constant_path: Path to the constant variables grib file
+        force_reload: If True, reload even if already cached
+    """
+    global _constant_data
+    if _constant_data is not None and not force_reload:
+        return _constant_data
+    
+    try:
+        ds = xr.open_dataset(constant_path, engine="cfgrib")
+        
+        # Check if latitude needs to be flipped (descending order)
+        if 'latitude' in ds.coords:
+            lat_vals = ds['latitude'].values
+            if len(lat_vals) > 1 and lat_vals[0] > lat_vals[1]:
+                # Latitude is descending (90 -> -90), need to flip
+                print("Flipping latitude dimension (was descending)")
+                ds = ds.isel(latitude=slice(None, None, -1))
+        elif 'lat' in ds.coords:
+            lat_vals = ds['lat'].values
+            if len(lat_vals) > 1 and lat_vals[0] > lat_vals[1]:
+                print("Flipping lat dimension (was descending)")
+                ds = ds.isel(lat=slice(None, None, -1))
+        
+        # Load ALL constant variables
+        constant_vars = []
+        var_names = []
+        
+        for var_name in ds.data_vars:
+            var_data = ds[var_name].values
+            if var_data.ndim == 3:  # (time, lat, lon)
+                constant_vars.append(var_data[0])  # Take first time step
+                var_names.append(var_name)
+            elif var_data.ndim == 2:  # (lat, lon)
+                constant_vars.append(var_data)
+                var_names.append(var_name)
+        
+        if not constant_vars:
+            print("Warning: No constant variables found in file")
+            return None
+        
+        # Stack to (n_vars, H, W)
+        constant_array = np.stack(constant_vars, axis=0)
+        mean = np.array([6.7437744e-01, 3.7082451e+03, 3.3500338e-01])
+        std = np.array([1.1743933e+00, 8.3167451e+03, 4.5905945e-01])
+        normalized_array = (constant_array - mean[:,None,None])/std[:,None,None]
+        # # Normalize each variable independently
+        # normalized_vars = []
+        # print("Normalizing constant variables:")
+        # for i, (var, name) in enumerate(zip(constant_array, var_names)):
+        #     mean = var.mean()
+        #     std = var.std()
+        #     if std > 1e-6:  # Avoid division by zero
+        #         normalized = (var - mean) / std
+        #     else:
+        #         normalized = var - mean
+        #     normalized_vars.append(normalized)
+        #     print(f"  {name}: mean={mean:.4f}, std={std:.4f}, range=[{var.min():.4f}, {var.max():.4f}]")
+        
+        constant_tensor = torch.tensor(normalized_array, dtype=torch.float32)
+        _constant_data = constant_tensor
+        print(f"Loaded and normalized {len(constant_vars)} constant variables for INR decoder: {var_names}")
+        print(f"Constant data shape: {constant_tensor.shape}")
+        return constant_tensor
+    except Exception as e:
+        print(f"Warning: Failed to load constant data from {constant_path}: {e}")
+        import traceback
+        traceback.print_exc()
+        return None
+
 
 def latlon2xyz(lat, lon):
     if type(lat) == torch.Tensor:
@@ -55,9 +135,9 @@ data_map = {
     'v': 'v_component_of_wind',
     'tcc': 'total_cloud_cover',
     'msl': 'mean_sea_level_pressure',
-    "lsm": "constants",
-    "o": "constants",
-    "l": "constants",
+    # "lsm": "constants",
+    # "o": "constants",
+    # "l": "constants",
 }
 
 mv_data_map = {
@@ -144,7 +224,7 @@ class WeatherBenchDataset(Dataset):
     def _load_data_xarray(self, levels):
         """Loading full data with xarray (.nc directory, single .nc, or single .zarr)."""
         # variable_lst = ["u_component_of_wind", "2m_temperature", "constants"]
-        variable_lst = ["u_component_of_wind", "v_component_of_wind", "temperature", "specific_humidity", "geopotential", "2m_temperature", "10m_u_component_of_wind", "10m_v_component_of_wind", "constants"]
+        variable_lst = ["u_component_of_wind", "v_component_of_wind", "temperature", "specific_humidity", "geopotential", "2m_temperature", "10m_u_component_of_wind", "10m_v_component_of_wind"]# "constants"
         file_list = []
         for variable in variable_lst:
             file_list.extend(glob(f"{self.data_root}/{variable}/*"))
@@ -157,7 +237,7 @@ class WeatherBenchDataset(Dataset):
             # compat="override", join="override",
             # combine_attrs="drop"
         )
-        dataset = dataset.drop_vars(["lat2d", "lon2d"])
+        # dataset = dataset.drop_vars(["lat2d", "lon2d"])
 
         if isinstance(self.training_time, (list, tuple)) and len(self.training_time) == 2:
             dataset = dataset.sel(time=slice(*self.training_time))
