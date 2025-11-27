@@ -22,14 +22,50 @@ def make_coord(shape, flatten=True):
     return coord
 
 
-def make_coord_cell(batch_size, h, w, device):
-    """Return (coord, cell) batched for LIIF. coord, cell shapes: (B, H*W, 2)."""
+def make_coord_cell(batch_size, h, w, device, org_res=None):
+    """Return (coord, cell) batched for LIIF. coord, cell shapes: (B, H*W, 2).
+    
+    Args:
+        batch_size: Batch size
+        h: Target height (lat dimension)
+        w: Target width (lon dimension)
+        device: Device to create tensors on
+        org_res: Original resolution (lat dimension). If None, uses standard [-1,1] coords.
+                 If provided, uses lat/lon aspect ratio aware coordinates.
+    """
     # normalize types
     if isinstance(h, (tuple, list)):
         h = h[0]
     if isinstance(w, (tuple, list)):
         w = w[0]
-    coord = make_coord((int(h), int(w)), flatten=True).to(device)
+    
+    if org_res is not None:
+        # Use lat/lon aspect ratio aware coordinates
+        # Original grid: lat x lon = org_res x (org_res*2)
+        # Target grid: h x w (where typically w = h*2)
+        target_res = int(h)
+        org_res = int(org_res)
+        
+        # Calculate bounds for lat
+        # bound = -1 + (1 + org_res/target_res) / (1+org_res)
+        bound_lat = -1 + (1 + org_res / target_res) / (1 + org_res)
+        lat_lin = torch.linspace(bound_lat, -bound_lat, steps=target_res)
+        
+        # Calculate bounds for lon
+        # bound = -1 + (1 + org_res/target_res) / (1+org_res*2)
+        # lon_lin = torch.linspace(-1, 1-1/target_res, steps=target_res*2)
+        bound_lon = -1 + (1 + org_res / target_res) / (1 + org_res * 2)
+        lon_lin = torch.linspace(-1, 1 - 1 / target_res, steps=target_res*2)
+        
+        # Create meshgrid
+        grid_y, grid_x = torch.meshgrid(lat_lin, lon_lin, indexing='ij')
+        coord = torch.stack([grid_y, grid_x], dim=-1)  # (H, W, 2)
+        coord = coord.view(-1, 2)  # (H*W, 2)
+        coord = coord.to(device)
+    else:
+        # Standard coordinates
+        coord = make_coord((int(h), int(w)), flatten=True).to(device)
+    
     cell = torch.ones_like(coord)
     cell[:, 0] *= 2 / h
     cell[:, 1] *= 2 / w
@@ -257,20 +293,31 @@ class LIIF(nn.Module):
 
     def _query(self, feat, coord, cell, time_feat=None, constant_data=None):
         B, C, Hp, Wp = feat.shape
+        
+        # Apply periodic padding to feature for lon/lat wrapping
+        # lon direction: add first column to the right
+        feat = torch.cat([feat, feat[..., [0]]], dim=-1)  # (B, C, Hp, Wp+1)
+        # lat direction: add last row to top, first row to bottom
+        feat = torch.cat([feat[..., [-1], :], feat, feat[..., [0], :]], dim=-2)  # (B, C, Hp+2, Wp+1)
+        
+        # Update dimensions after padding
+        Hp_padded, Wp_padded = feat.shape[2], feat.shape[3]
+        
         if self.local_ensemble:
             vx_lst, vy_lst = [-1, 1], [-1, 1]
             eps_shift = 1e-6
         else:
             vx_lst, vy_lst, eps_shift = [0], [0], 0.0
 
-        rx = 1.0 / Hp
-        ry = 1.0 / Wp
+        rx = 1.0 / Hp  # Use original Hp for local ensemble shift
+        ry = 1.0 / Wp  # Use original Wp for local ensemble shift
 
-        # precompute feature grid coords in [-1,1]
-        feat_coord = make_coord((Hp, Wp), flatten=False).to(feat.device)
-        feat_coord = feat_coord.permute(2, 0, 1).unsqueeze(0).expand(B, 2, Hp, Wp)
+        # precompute feature grid coords in [-1,1] for padded feature
+        # For padded feature (Hp+2, Wp+1), coordinates span [-1, 1] with align_corners=True
+        feat_coord = make_coord((Hp_padded, Wp_padded), flatten=False).to(feat.device)
+        feat_coord = feat_coord.permute(2, 0, 1).unsqueeze(0).expand(B, 2, Hp_padded, Wp_padded)
         
-        # Prepare constant data if available
+        # Prepare constant data if available - also apply periodic padding
         # constant_data: (n_const, H_const, W_const)
         constant_feat = None
         if constant_data is not None:
@@ -279,6 +326,12 @@ class LIIF(nn.Module):
             n_const, H_const, W_const = constant_data.shape
             # Expand to batch size: (1, n_const, H_const, W_const) -> (B, n_const, H_const, W_const)
             const_expanded = constant_data.unsqueeze(0).expand(B, -1, -1, -1)
+            
+            # Apply periodic padding to constant data (same as feature)
+            # lon direction: add first column to the right
+            const_expanded = torch.cat([const_expanded, const_expanded[..., [0]]], dim=-1)  # (B, n_const, H_const, W_const+1)
+            # lat direction: add last row to top, first row to bottom
+            const_expanded = torch.cat([const_expanded[..., [-1], :], const_expanded, const_expanded[..., [0], :]], dim=-2)  # (B, n_const, H_const+2, W_const+1)
         
         # Create noisy coordinates for training (but keep clean coords for constant sampling)
         coord_noisy = coord.clone()
@@ -310,8 +363,8 @@ class LIIF(nn.Module):
                 coord_noisy_[:, :, 1] = (coord_noisy_[:, :, 1] + vy * ry + eps_shift).clamp(-1 + 1e-6, 1 - 1e-6)
                 
                 # Sample features and positions using noisy coordinates
-                q_feat = F.grid_sample(feat, coord_noisy_.flip(-1).unsqueeze(1), mode='bilinear', align_corners=False)[:, :, 0, :].permute(0, 2, 1)
-                q_coord = F.grid_sample(feat_coord, coord_noisy_.flip(-1).unsqueeze(1), mode='bilinear', align_corners=False)[:, :, 0, :].permute(0, 2, 1)
+                q_feat = F.grid_sample(feat, coord_noisy_.flip(-1).unsqueeze(1), mode='bilinear', align_corners=True)[:, :, 0, :].permute(0, 2, 1)
+                q_coord = F.grid_sample(feat_coord, coord_noisy_.flip(-1).unsqueeze(1), mode='bilinear', align_corners=True)[:, :, 0, :].permute(0, 2, 1)
                 rel_coord = coord - q_coord
                 rel_coord[:, :, 0] *= Hp
                 rel_coord[:, :, 1] *= Wp
@@ -345,18 +398,19 @@ class LIIF(nn.Module):
                 if constant_data is not None and self.constant_mlp is not None:
                     # Sample constant data at CLEAN query coordinates (no noise)
                     # coord_clean: (B, Q, 2) in [-1, 1] - no training noise
-                    # const_expanded: (B, n_const, H_const, W_const)
+                    # const_expanded: (B, n_const, H_const+2, W_const+1) with periodic padding
                     # grid_sample expects (B, H, W, 2) where last dim is (x, y) in [-1, 1]
+                    # Use align_corners=True to match periodic padding
                     coord_for_sample = coord_clean.flip(-1).unsqueeze(1)  # (B, 1, Q, 2) with (x, y)
                     const_sampled = F.grid_sample(
                         const_expanded, 
                         coord_for_sample, 
                         mode='bilinear', 
-                        align_corners=False
+                        align_corners=True
                     )  # (B, n_const, 1, Q)
                     const_sampled = const_sampled.squeeze(2).permute(0, 2, 1).contiguous()  # (B, Q, n_const)
                     
-                    # Encode constant features through MLP: (B, Q, n_const) -> (B, Q, 16)
+                    # Encode constant features through MLP: (B, Q, n_const) -> (B, Q, constant_mlp_out_dim)
                     const_encoded = self.constant_mlp(const_sampled)
                     inp = torch.cat([inp, const_encoded], dim=-1)
                 else:
@@ -380,14 +434,14 @@ class LIIF(nn.Module):
         return ret
 
     def forward(self, feat, output_size, train_mask, coord=None, cell=None, return_img=True, bsize=None, 
-                time_of_day=None, time_of_year=None, constant_data=None):
+                time_of_day=None, time_of_year=None, constant_data=None, org_res=None):
         B, C, Hp, Wp = feat.shape
         if isinstance(output_size, int):
             H = W = int(output_size)
         else:
             H, W = int(output_size[0]), int(output_size[1])
         if coord is None or cell is None:
-            coord, cell = make_coord_cell(B, H, W, feat.device)
+            coord, cell = make_coord_cell(B, H, W, feat.device, org_res=org_res)
         
         # Prepare time encoding if needed
         time_feat = None

@@ -148,6 +148,7 @@ def main():
     # One batch from test loader
     with torch.no_grad():
         for loader, split in [(exp.data.test_loader, 'test'), (exp.data.train_loader, 'train')]:
+            print(f"mean,std {loader.dataset.norm_stats['t2m']}")
             batch = next(iter(loader))
             bx = batch[0]  # First element is input data
             by = batch[1]  # Second element is target data

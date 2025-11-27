@@ -236,8 +236,11 @@ class WINDY_Model(nn.Module):
                     time_of_day_expanded = None
                     time_of_year_expanded = None
                 
+                # org_res is the original lat resolution (H dimension)
+                org_res = H
+                
                 out = self._process_large_output(dec_seq, H_out, W_out, chunk_size, B, T_out,
-                                                 time_of_day_expanded, time_of_year_expanded)
+                                                 time_of_day_expanded, time_of_year_expanded, org_res=org_res)
             else:
                 # Prepare time info for INR decoder if using time encoding
                 # Expand time info for each timestep in T_out
@@ -268,6 +271,10 @@ class WINDY_Model(nn.Module):
                 if self.constant_data is not None:
                     const_data = self.constant_data.to(dec_seq.device)
                 
+                # org_res is the original lat resolution (H dimension)
+                # Input resolution: H x W where W = H*2 typically
+                org_res = H
+                
                 out = self.inr_dec(
                     dec_seq,
                     output_size=(H_out, W_out),
@@ -275,7 +282,8 @@ class WINDY_Model(nn.Module):
                     train_mask=float(self.args['train_mask']),
                     time_of_day=time_of_day_expanded,
                     time_of_year=time_of_year_expanded,
-                    constant_data=const_data
+                    constant_data=const_data,
+                    org_res=org_res
                 )
             if isinstance(out, dict):
                 # out: {'pred': (N,C,H,W), 'mask': (N,1,H,W)} with N=B*T_out
@@ -292,7 +300,7 @@ class WINDY_Model(nn.Module):
             return Y, kl
 
     def _process_large_output(self, dec_seq, H_out, W_out, chunk_size, B, T_out, 
-                             time_of_day=None, time_of_year=None):
+                             time_of_day=None, time_of_year=None, org_res=None):
         """Process very large outputs by dividing into spatial patches."""
         N, C = dec_seq.shape[0], dec_seq.shape[1]
         
@@ -337,7 +345,8 @@ class WINDY_Model(nn.Module):
                     train_mask=float(self.args['train_mask']),
                     time_of_day=time_of_day,
                     time_of_year=time_of_year,
-                    constant_data=const_data
+                    constant_data=const_data,
+                    org_res=org_res
                 )
                 
                 if isinstance(patch_out, dict):

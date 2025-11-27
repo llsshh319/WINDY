@@ -52,11 +52,14 @@
             "args": [
                 "-ex", "work_dirs/1118_191116_test/checkpoints/last.ckpt",
                 "--data_root", "/hub_data3/seunghun",
-                "--output_size", "512", "1024",
+                "--output_size", "128", "256",
                 "--aft_seq_length", "12"
             ],
             "cwd": "${workspaceFolder}",
-            "console": "integratedTerminal"
+            "console": "integratedTerminal",
+            "env": {
+                "CUDA_VISIBLE_DEVICES": "1"
+            }
         },
         {
             
