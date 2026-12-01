@@ -22,7 +22,7 @@ def make_coord(shape, flatten=True):
     return coord
 
 
-def make_coord_cell(batch_size, h, w, device, org_res=None):
+def make_coord_cell(batch_size, h, w, device, flatten=True, org_res=None):
     """Return (coord, cell) batched for LIIF. coord, cell shapes: (B, H*W, 2).
     
     Args:
@@ -40,37 +40,47 @@ def make_coord_cell(batch_size, h, w, device, org_res=None):
         w = w[0]
     
     if org_res is not None:
-        # Use lat/lon aspect ratio aware coordinates
-        # Original grid: lat x lon = org_res x (org_res*2)
-        # Target grid: h x w (where typically w = h*2)
-        target_res = int(h)
-        org_res = int(org_res)
-        
-        # Calculate bounds for lat
-        # bound = -1 + (1 + org_res/target_res) / (1+org_res)
-        bound_lat = -1 + (1 + org_res / target_res) / (1 + org_res)
-        lat_lin = torch.linspace(bound_lat, -bound_lat, steps=target_res)
-        
-        # Calculate bounds for lon
-        # bound = -1 + (1 + org_res/target_res) / (1+org_res*2)
-        # lon_lin = torch.linspace(-1, 1-1/target_res, steps=target_res*2)
-        bound_lon = -1 + (1 + org_res / target_res) / (1 + org_res * 2)
-        lon_lin = torch.linspace(-1, 1 - 1 / target_res, steps=target_res*2)
-        
+        if org_res %2 == 1:
+            target_res = int(h)
+            org_res = int(org_res)-1
+            
+            bound_lat = -1 + (org_res / target_res) / (1 + org_res)
+            lat_lin = torch.linspace(bound_lat, -bound_lat, steps=target_res)
+
+            target_res = int(w)
+            lon_lin = torch.linspace(-1, 1 - 2 / target_res, steps=target_res)
+        else:
+            target_res = int(h)
+            org_res = int(org_res)
+            
+            bound_lat = -1 + (1 + org_res / target_res) / (1 + org_res)
+            if target_res % 2 == 1:
+                bound_lat = -1 + 1 / (1 + org_res)
+            lat_lin = torch.linspace(bound_lat, -bound_lat, steps=target_res)
+
+            target_res = int(w)
+            lon_lin = torch.linspace(-1, 1 - 2 / target_res, steps=target_res)
+                    
         # Create meshgrid
         grid_y, grid_x = torch.meshgrid(lat_lin, lon_lin, indexing='ij')
         coord = torch.stack([grid_y, grid_x], dim=-1)  # (H, W, 2)
-        coord = coord.view(-1, 2)  # (H*W, 2)
+        if flatten:
+            coord = coord.view(-1, 2)  # (H*W, 2)
         coord = coord.to(device)
     else:
         # Standard coordinates
-        coord = make_coord((int(h), int(w)), flatten=True).to(device)
+        coord = make_coord((int(h), int(w)), flatten=flatten).to(device)
     
     cell = torch.ones_like(coord)
     cell[:, 0] *= 2 / h
     cell[:, 1] *= 2 / w
-    coord = coord.unsqueeze(0).repeat(batch_size, 1, 1)
-    cell = cell.unsqueeze(0).repeat(batch_size, 1, 1)
+    if batch_size != 0:
+        if flatten:
+            coord = coord.unsqueeze(0).repeat(batch_size, 1, 1)
+            cell = cell.unsqueeze(0).repeat(batch_size, 1, 1)   
+        else:
+            coord = coord.unsqueeze(0).repeat(batch_size, 1, 1, 1)
+            cell = cell.unsqueeze(0).repeat(batch_size, 1, 1, 1)
     return coord, cell
 
 
@@ -291,14 +301,15 @@ class LIIF(nn.Module):
         else:
             self.hash_encoder = None
 
-    def _query(self, feat, coord, cell, time_feat=None, constant_data=None):
+    def _query(self, feat, coord, cell, time_feat=None, constant_data=None, org_res=None, output_size=None, mask=None, ql=None, qr=None):
         B, C, Hp, Wp = feat.shape
+        bs, q = coord.shape[:2]  # batch size, query size
         
         # Apply periodic padding to feature for lon/lat wrapping
         # lon direction: add first column to the right
         feat = torch.cat([feat, feat[..., [0]]], dim=-1)  # (B, C, Hp, Wp+1)
         # lat direction: add last row to top, first row to bottom
-        feat = torch.cat([feat[..., [-1], :], feat, feat[..., [0], :]], dim=-2)  # (B, C, Hp+2, Wp+1)
+        feat = torch.cat([feat[..., [0], :], feat, feat[..., [-1], :]], dim=-2)  # (B, C, Hp+2, Wp+1)
         
         # Update dimensions after padding
         Hp_padded, Wp_padded = feat.shape[2], feat.shape[3]
@@ -314,124 +325,109 @@ class LIIF(nn.Module):
 
         # precompute feature grid coords in [-1,1] for padded feature
         # For padded feature (Hp+2, Wp+1), coordinates span [-1, 1] with align_corners=True
-        feat_coord = make_coord((Hp_padded, Wp_padded), flatten=False).to(feat.device)
+        feat_coord = make_coord_cell(0, Hp_padded, Wp_padded, feat.device, flatten=False, org_res=org_res)[0]
         feat_coord = feat_coord.permute(2, 0, 1).unsqueeze(0).expand(B, 2, Hp_padded, Wp_padded)
         
         # Prepare constant data if available - also apply periodic padding
         # constant_data: (n_const, H_const, W_const)
-        constant_feat = None
+        # constant_feat = None
         if constant_data is not None:
-            # Resize constant data to match output resolution if needed
-            # and sample at query coordinates
-            n_const, H_const, W_const = constant_data.shape
-            # Expand to batch size: (1, n_const, H_const, W_const) -> (B, n_const, H_const, W_const)
+            # Expand and pad constant data once outside loops
+            n_const = constant_data.shape[0]
             const_expanded = constant_data.unsqueeze(0).expand(B, -1, -1, -1)
-            
-            # Apply periodic padding to constant data (same as feature)
-            # lon direction: add first column to the right
-            const_expanded = torch.cat([const_expanded, const_expanded[..., [0]]], dim=-1)  # (B, n_const, H_const, W_const+1)
-            # lat direction: add last row to top, first row to bottom
-            const_expanded = torch.cat([const_expanded[..., [-1], :], const_expanded, const_expanded[..., [0], :]], dim=-2)  # (B, n_const, H_const+2, W_const+1)
+            # Pad lon (periodic) and lat (edge) if needed
+            const_expanded = torch.cat([const_expanded, const_expanded[..., [0]]], dim=-1)
+            # const_expanded: (B, n_const, H_const, W_const+1)
+        else:
+            const_expanded = None
+
+        # precompute feature grid coords in [-1,1] for padded feature once
+        # For padded feature (Hp+2, Wp+1), coordinates span [-1, 1] with align_corners=True
+        feat_coord = make_coord_cell(0, Hp_padded, Wp_padded, feat.device, flatten=False, org_res=org_res)[0]
+        feat_coord = feat_coord.permute(2, 0, 1).unsqueeze(0).expand(B, 2, Hp_padded, Wp_padded)
         
-        # Create noisy coordinates for training (but keep clean coords for constant sampling)
+        # Determine query resolution for clean coordinate generation
+        H, W = output_size if output_size is not None else (Hp, Wp)
+        
+        # Create noisy coordinates for training 
         coord_noisy = coord.clone()
-        if self.training and self.inr_coord_noise:
-            # Add small noise to coordinates during training for regularization
-            # Noise scale: smaller than 1/(4*resolution) in normalized [-1,1] space
-            # Noise in [-1,1] space: max noise = 2/(4*res) = 0.5/res
-            # Use configurable noise scale: noise_scale = coord_noise_scale / resolution
-            # Estimate resolution from number of query points
-            # Q = coord.shape[1]
-            # estimated_res = int(Q ** 0.5)  # Approximate resolution
-            noise_scale = self.coord_noise_scale / 256
+        if self.training and getattr(self, 'inr_coord_noise', False):
+            noise_scale = getattr(self, 'coord_noise_scale', 1.0) / 256
             noise = torch.randn_like(coord_noisy) * noise_scale
-            coord_noisy = coord_noisy + noise
-            # Clamp to valid range
-            coord_noisy = coord_noisy.clamp(-1 + 1e-6, 1 - 1e-6)
+            coord_noisy = (coord_noisy + noise).clamp(-1 + 1e-6, 1 - 1e-6)
 
         preds, areas = [], []
         for vx in vx_lst:
             for vy in vy_lst:
-                # Clean coordinates for constant sampling (no noise)
-                coord_clean = coord.clone()
-                coord_clean[:, :, 0] = (coord_clean[:, :, 0] + vx * rx + eps_shift).clamp(-1 + 1e-6, 1 - 1e-6)
-                coord_clean[:, :, 1] = (coord_clean[:, :, 1] + vy * ry + eps_shift).clamp(-1 + 1e-6, 1 - 1e-6)
-                
+                # 1. Coordinate Generation (Optimized)
                 # Noisy coordinates for feature sampling (with noise during training)
                 coord_noisy_ = coord_noisy.clone()
                 coord_noisy_[:, :, 0] = (coord_noisy_[:, :, 0] + vx * rx + eps_shift).clamp(-1 + 1e-6, 1 - 1e-6)
                 coord_noisy_[:, :, 1] = (coord_noisy_[:, :, 1] + vy * ry + eps_shift).clamp(-1 + 1e-6, 1 - 1e-6)
                 
-                # Sample features and positions using noisy coordinates
+                # 2. Grid Sampling
+                # Sample features and position-encodings
                 q_feat = F.grid_sample(feat, coord_noisy_.flip(-1).unsqueeze(1), mode='bilinear', align_corners=True)[:, :, 0, :].permute(0, 2, 1)
                 q_coord = F.grid_sample(feat_coord, coord_noisy_.flip(-1).unsqueeze(1), mode='bilinear', align_corners=True)[:, :, 0, :].permute(0, 2, 1)
+                
+                # 3. Relative Coordinate Calculation
                 rel_coord = coord - q_coord
                 rel_coord[:, :, 0] *= Hp
                 rel_coord[:, :, 1] *= Wp
-                # Choose coordinates to encode
                 enc_src = rel_coord if self.encode_rel_coords else coord
+                
                 if self.coord_encoding == 'fourier':
-                    if self.posenc_num_freqs > 0:
-                        coord_feat = fourier_encode(enc_src, self.posenc_num_freqs, include_input=self.posenc_include_input)
-                    else:
-                        coord_feat = enc_src
+                    coord_feat = fourier_encode(enc_src, self.posenc_num_freqs, include_input=self.posenc_include_input) if self.posenc_num_freqs > 0 else enc_src
                 elif self.coord_encoding == 'hashgrid':
-                    coord_feat = self.hash_encoder(coord)
-                    coord_feat = torch.cat([coord_feat, enc_src], dim=-1)
+                    coord_feat = torch.cat([self.hash_encoder(coord), enc_src], dim=-1)
                 else:
                     coord_feat = enc_src
+                
                 inp = torch.cat([q_feat, coord_feat], dim=-1)
                 if self.cell_decode:
                     rel_cell = cell.clone()
-                    rel_cell[:, :, 0] *= Hp
-                    rel_cell[:, :, 1] *= Wp
+                    rel_cell[:, :, 0] *= Hp; rel_cell[:, :, 1] *= Wp
                     inp = torch.cat([inp, rel_cell], dim=-1)
-                # Add time encoding if available
+                
                 if self.use_time_encoding and time_feat is not None:
-                    # time_feat: (B, Q, 4) - [tod_sin, tod_cos, toy_sin, toy_cos]
                     inp = torch.cat([inp, time_feat], dim=-1)
-                
-                # Get batch size and query size early
-                bs, q = coord.shape[:2]
-                
-                # Add encoded constant features (use CLEAN coordinates without noise)
-                if constant_data is not None and self.constant_mlp is not None:
-                    # Sample constant data at CLEAN query coordinates (no noise)
-                    # coord_clean: (B, Q, 2) in [-1, 1] - no training noise
-                    # const_expanded: (B, n_const, H_const+2, W_const+1) with periodic padding
-                    # grid_sample expects (B, H, W, 2) where last dim is (x, y) in [-1, 1]
-                    # Use align_corners=True to match periodic padding
-                    coord_for_sample = coord_clean.flip(-1).unsqueeze(1)  # (B, 1, Q, 2) with (x, y)
+
+                # 4. Constant Data Integration (Optimized - reusing sample coords)
+                if const_expanded is not None and self.constant_mlp is not None:
+                    # Sample constant data at the EXACT SAME coordinates as features (but clean/original)
+                    coord_clean = coord.clone()
+                    coord_clean[:, :, 0] = (coord_clean[:, :, 0] + vx * rx + eps_shift).clamp(-1 + 1e-6, 1 - 1e-6)
+                    coord_clean[:, :, 1] = (coord_clean[:, :, 1] + vy * ry + eps_shift).clamp(-1 + 1e-6, 1 - 1e-6)
+                    
                     const_sampled = F.grid_sample(
                         const_expanded, 
-                        coord_for_sample, 
+                        coord_clean.flip(-1).unsqueeze(1), 
                         mode='bilinear', 
                         align_corners=True
-                    )  # (B, n_const, 1, Q)
-                    const_sampled = const_sampled.squeeze(2).permute(0, 2, 1).contiguous()  # (B, Q, n_const)
+                    ).squeeze(2).permute(0, 2, 1).contiguous()  # (B, Q, n_const)
                     
-                    # Encode constant features through MLP: (B, Q, n_const) -> (B, Q, constant_mlp_out_dim)
-                    const_encoded = self.constant_mlp(const_sampled)
-                    inp = torch.cat([inp, const_encoded], dim=-1)
+                    inp = torch.cat([inp, self.constant_mlp(const_sampled)], dim=-1)
                 else:
-                    # No constant data, use zero padding
-                    const_zeros = torch.zeros(bs, q, self.constant_mlp_out_dim, 
-                                             device=inp.device, dtype=inp.dtype)
+                    const_zeros = torch.zeros(bs, q, self.constant_mlp_out_dim, device=inp.device, dtype=inp.dtype)
                     inp = torch.cat([inp, const_zeros], dim=-1)
                 
+                # 5. MLP Inference
                 pred = self.imnet(inp.view(bs * q, -1)).view(bs, q, -1)
                 preds.append(pred)
                 area = (rel_coord[:, :, 0].abs() * rel_coord[:, :, 1].abs()) + 1e-9
                 areas.append(area)
 
+        # 6. Area-weighting Ensemble
         tot_area = torch.stack(areas).sum(dim=0)
         if self.local_ensemble:
             areas[0], areas[3] = areas[3], areas[0]
             areas[1], areas[2] = areas[2], areas[1]
+        
         ret = 0
         for pred, area in zip(preds, areas):
             ret = ret + pred * (area / tot_area).unsqueeze(-1)
         return ret
+
 
     def forward(self, feat, output_size, train_mask, coord=None, cell=None, return_img=True, bsize=None, 
                 time_of_day=None, time_of_year=None, constant_data=None, org_res=None):
@@ -479,6 +475,9 @@ class LIIF(nn.Module):
             if time_feat is not None:
                 time_feat = time_feat[:, mask, :]
             masked = True
+        # else:
+        #     mask = torch.full((H * W,), True, dtype=torch.bool, device=feat.device)
+        #     masked = True
         # If training and chunk size not provided, default to no chunking; otherwise honor given bsize
         chunk = 0 if (self.training and (bsize is None)) else (int(bsize) if bsize is not None else 65536)
         if chunk > 0:
@@ -486,12 +485,26 @@ class LIIF(nn.Module):
             preds, ql = [], 0
             while ql < n:
                 qr = min(ql + chunk, n)
-                time_chunk = time_feat[:, ql:qr, :] if time_feat is not None else None
-                preds.append(self._query(feat, coord[:, ql:qr, :], cell[:, ql:qr, :], time_chunk, constant_data))
+                # Ensure memory is released between chunks
+                chunk_res = self._query(
+                    feat, 
+                    coord[:, ql:qr, :], 
+                    cell[:, ql:qr, :], 
+                    time_feat[:, ql:qr, :] if time_feat is not None else None, 
+                    constant_data, 
+                    org_res, 
+                    output_size, 
+                    mask[ql:qr] if masked else None, 
+                    ql, 
+                    qr
+                )
+                preds.append(chunk_res)
                 ql = qr
             out = torch.cat(preds, dim=1)
+            # Free chunk list immediately
+            del preds
         else:
-            out = self._query(feat, coord, cell, time_feat, constant_data)
+            out = self._query(feat, coord, cell, time_feat, constant_data, org_res, output_size, mask)
         # If masked sampling was used, scatter back to dense map and return mask
         if masked:
             # out: (N, Q, C); broadcast a 1D boolean mask over batch to select target pixels

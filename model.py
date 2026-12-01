@@ -10,13 +10,16 @@ from modules.latent_ode import LatentNeuralODE
 
 
 class WINDY_Model(nn.Module):
-    def __init__(self, in_shape, hid_S=16, hid_T=256, N_S=4, N_T=4, model_type='gSTA',
+    def __init__(self, in_shape, out_C=None, hid_S=16, hid_T=256, N_S=4, N_T=4, model_type='gSTA',
                  mlp_ratio=8., drop=0.0, drop_path=0.0, spatio_kernel_enc=3,
                  spatio_kernel_dec=3, act_inplace=True, **kwargs):
         super(WINDY_Model, self).__init__()
         self.args = kwargs
         T, C, H, W = in_shape  # T is pre_seq_length
         self.init_T = T
+        
+        # Determine output channels (default to input C if not specified)
+        out_C = out_C if out_C is not None else C
         
         # If time encoding is enabled, add 4 channels to input (tod_sin, tod_cos, toy_sin, toy_cos)
         use_inr_dec = bool(kwargs.get('use_inr_decoder', False))
@@ -43,7 +46,7 @@ class WINDY_Model(nn.Module):
             self.dec = None
             self.inr_dec = LIIF(
                 in_dim=self.enc_out_dim,
-                out_dim=C,
+                out_dim=out_C,
                 hidden_list=kwargs['inr_hidden'],
                 posenc_num_freqs=int(kwargs['posenc_num_freqs']),
                 posenc_include_input=bool(kwargs['posenc_include_input']),
@@ -60,7 +63,7 @@ class WINDY_Model(nn.Module):
                 coord_noise_scale=float(kwargs.get('inr_coord_noise_scale', 0.3))
             )
         else:
-            self.dec = Decoder(self.enc_out_dim, C, N_S, spatio_kernel_dec, act_inplace=act_inplace, C_hid_skip=hid_S)
+            self.dec = Decoder(self.enc_out_dim, out_C, N_S, spatio_kernel_dec, act_inplace=act_inplace, C_hid_skip=hid_S)
             self.inr_dec = None
 
         model_type = 'gsta' if model_type is None else model_type.lower()
@@ -135,6 +138,25 @@ class WINDY_Model(nn.Module):
                 x_raw = torch.cat([x_raw, time_features], dim=2)
                 C = C + 4  # Update channel count
         
+        # Important: self.dec or self.inr_dec are already initialized with out_C
+        # but we need to know the output channel count for reshape
+        # 0. Dynamic Constant Data Interpolation (Inference-ready)
+        if self.constant_data is not None:
+            B_in, T_in, C_in, H_in, W_in = x_raw.shape
+            H_c, W_c = self.constant_data.shape[-2:]
+            if (H_in, W_in) != (H_c, W_c):
+                from dataloader import load_constant_data
+                # Reload/Re-interpolate to match current input resolution
+                # This handles high-res inference correctly
+                new_const = load_constant_data(self.constant_path, target_resolution=(H_in, W_in))
+                if new_const is not None:
+                    self.constant_data = new_const.to(x_raw.device)
+                
+        if self.inr_dec is not None:
+            out_C = self.inr_dec.imnet.net[-1].out_features
+        else:
+            out_C = self.dec.readout.out_channels
+        
         x = x_raw.view(B*T, C, H, W)
 
         if aft_seq_length is None:
@@ -203,7 +225,7 @@ class WINDY_Model(nn.Module):
 
         if self.inr_dec is None:
             Y = self.dec(dec_seq, skip)
-            Y = Y.reshape(B, T_out, C, H_out, W_out)
+            Y = Y.reshape(B, T_out, -1, H_out, W_out)
         else:
             Hp, Wp = H_, W_
             # Auto-adjust chunk size based on output size to prevent memory issues
@@ -293,7 +315,7 @@ class WINDY_Model(nn.Module):
                     return out
                 else:
                     return out, kl
-            Y = out.view(B, T_out, C, H_out, W_out)
+            Y = out.view(B, T_out, -1, H_out, W_out)
         if kl is None:
             return Y
         else:

@@ -8,6 +8,8 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
 import tqdm
+import h5py
+import netCDF4
 
 from utils.utils import create_loader
 
@@ -46,7 +48,7 @@ def load_constant_data(constant_path="/hub_data2/seunghun/constant_0.25.grib", f
             lat_vals = ds['latitude'].values
             if len(lat_vals) > 1 and lat_vals[0] > lat_vals[1]:
                 # Latitude is descending (90 -> -90), need to flip
-                print("Flipping latitude dimension (was descending)")
+                # print("Flipping latitude dimension (was descending)")
                 ds = ds.isel(latitude=slice(None, None, -1))
         elif 'lat' in ds.coords:
             lat_vals = ds['lat'].values
@@ -214,151 +216,473 @@ class WeatherBenchDataset(Dataset):
         self.use_augment = use_augment
         self.prefetch_all = prefetch_all
         
-        self.time = None
-        self.time_size = self.training_time
+        self.data = []
+        import pickle
+        import os.path as osp
+        # Prioritize norm_stats in data_root, then script dir, then CWD
+        norm_path = osp.join(self.data_root, 'norm_stats.pkl')
+        if not osp.exists(norm_path):
+            norm_path = osp.join(osp.dirname(osp.abspath(__file__)), 'norm_stats.pkl')
+        if not osp.exists(norm_path):
+            norm_path = 'norm_stats.pkl'
+            
+        try:
+            with open(norm_path, 'rb') as f:
+                self.norm_stats = pickle.load(f)
+        except Exception as e:
+            print(f"Warning: Failed to load norm_stats from {norm_path}: {e}")
+            # Fallback to empty dict or handle error
+            self.norm_stats = {}
 
-        self.data, self.mean, self.std = [], [], []
-        self.prefetched_data = None
-
-        if levels != 'all':
-            levels = levels if isinstance(levels, list) else [levels]
-            levels = [int(level) for level in levels]
-        if isinstance(data_name, str) and data_name in mv_data_map:
-            data_names = mv_data_map[data_name]
-        else:
-            data_names = data_name if isinstance(data_name, list) else [data_name]
+        if self.mean is None or (isinstance(self.mean, list) and not self.mean):
+            # Try to get mean of target (first var in data_name or t2m)
+            target_short = self.data_name[0] if isinstance(self.data_name, list) else self.data_name
+            if target_short in self.norm_stats:
+                self.mean = self.norm_stats[target_short][0]
+            elif 't2m' in self.norm_stats:
+                self.mean = self.norm_stats['t2m'][0]
+            else:
+                self.mean = 0.0
+                
+        if self.std is None or (isinstance(self.std, list) and not self.std):
+            target_short = self.data_name[0] if isinstance(self.data_name, list) else self.data_name
+            if target_short in self.norm_stats:
+                self.std = self.norm_stats[target_short][1]
+            elif 't2m' in self.norm_stats:
+                self.std = self.norm_stats['t2m'][1]
+            else:
+                self.std = 1.0
+        self._nc_file_cache = {}  # Cache for h5py.File objects
+        self._nc_var_cache = {}   # Cache for h5py.Dataset objects
+        self.long_to_short = {
+            "u_component_of_wind": "u",
+            "v_component_of_wind": "v",
+            "temperature": "t",
+            "specific_humidity": "q",
+            "geopotential": "z",
+            "2m_temperature": "t2m",
+            "10m_u_component_of_wind": "u10",
+            "10m_v_component_of_wind": "v10",
+            "mean_sea_level_pressure": "msl",
+            "msl": "msl"
+        }
 
         self._load_data_xarray(levels=levels)
 
         # Robust valid index computation so that i+offsets stay within [0, T-1]
-        min_offset = int(min(np.min(self.idx_in), np.min(self.idx_out)))
-        max_offset = int(max(np.max(self.idx_in), np.max(self.idx_out)))
-        start = 0 if min_offset >= 0 else -min_offset
-        end = len(self.data.time) - (max_offset if max_offset > 0 else 0)
-        end = max(start, end)
-        self.valid_idx = np.arange(start, end)
+        if self.total_time_len > 0:
+            min_offset = int(min(np.min(self.idx_in), np.min(self.idx_out)))
+            max_offset = int(max(np.max(self.idx_in), np.max(self.idx_out)))
+            start = 0 if min_offset >= 0 else -min_offset
+            end = self.total_time_len - (max_offset if max_offset > 0 else 0)
+            end = max(start, end)
+            self.valid_idx = np.arange(start, end)
+        else:
+            self.valid_idx = np.array([], dtype=np.int64)
         
+        # Pre-calculate time features
+        if self.valid_idx.shape[0] > 0:
+            import pandas as pd
+            time_pd = pd.to_datetime(self.time_values)
+            self.hour_features = time_pd.hour.values.astype(np.float32)
+            self.day_features = (time_pd.dayofyear.values - 1).astype(np.float32)
+
+            self.raw_transforms = {}
+            for var in self.level_vars + self.single_vars:
+                short = self.long_to_short[var] if var in self.long_to_short else var
+                if short not in self.norm_stats:
+                    print(f"Warning: Normalization stats for {short} not found. using (0, 1)")
+                    mean, std = 0.0, 1.0
+                else:
+                    mean, std = self.norm_stats[short]
+                
+                sample_file = self.var_files[var][self.years[0]]
+                if sample_file.endswith('.grib'):
+                    # MSL is usually the only GRIB here, and it's already in norm_stats or calculated
+                    # Just sets a dummy transform as we handle MSL separately in _get_vars_sequences
+                    self.raw_transforms[var] = {'scale': 1.0, 'offset': 0.0}
+                    continue
+
+                with h5py.File(sample_file, 'r') as f:
+                    v = f[short if short in f else var]
+                    sf = v.attrs.get('scale_factor', 1.0)
+                    ao = v.attrs.get('add_offset', 0.0)
+                    if isinstance(sf, np.ndarray): sf = sf[0]
+                    if isinstance(ao, np.ndarray): ao = ao[0]
+                
+                self.raw_transforms[var] = {'scale': sf / std, 'offset': (ao - mean) / std}
+
+            self.norm_level_scale = np.array([self.raw_transforms[v]['scale'] for v in self.level_vars], dtype=np.float32)[:, None, None, None, None]
+            self.norm_level_offset = np.array([self.raw_transforms[v]['offset'] for v in self.level_vars], dtype=np.float32)[:, None, None, None, None]
+            self.norm_single_scale = np.array([self.raw_transforms[v]['scale'] for v in self.single_vars], dtype=np.float32)[:, None, None, None]
+            self.norm_single_offset = np.array([self.raw_transforms[v]['offset'] for v in self.single_vars], dtype=np.float32)[:, None, None, None]
+        else:
+            self.hour_features = self.day_features = np.array([])
+            self.raw_transforms = {}
+            self.norm_level_scale = self.norm_level_offset = self.norm_single_scale = self.norm_single_offset = np.array([])
+
         # Prefetch all data if requested
         if self.prefetch_all:
             self._prefetch_data()
-        pass
+
+        # Deterministic Rank Logging
+        from utils.utils import get_dist_info
+        rank, world_size = get_dist_info()
+        print(f"Dataset Init Complete (Rank {rank}/{world_size}): {len(self.valid_idx)} samples")
+
+        # Crucial: Wipe handles immediately to avoid corruption during process forks
+        self.clear_cache()
+
+    def clear_cache(self):
+        """Wipe the h5py handle cache.""" 
+        for ds in self._nc_file_cache.values():
+            try:
+                ds.close()
+            except:
+                pass
+        self._nc_file_cache = {}
+        self._nc_var_cache = {}
 
     def _load_data_xarray(self, levels):
-        """Loading full data with xarray (.nc directory, single .nc, or single .zarr)."""
-        # variable_lst = ["u_component_of_wind", "2m_temperature", "constants"]
-        variable_lst = ["u_component_of_wind", "v_component_of_wind", "temperature", "specific_humidity", "geopotential", "2m_temperature", "10m_u_component_of_wind", "10m_v_component_of_wind"]# "constants"
-        file_list = []
+        """Loading full data with manual indexing (Zero-Wait)."""
+        # Dynamic variable categorization based on self.data_name
+        requested_vars = self.data_name if isinstance(self.data_name, list) else [self.data_name]
+        
+        # We need to map short names to full GRIB/HDF5 names
+        short_to_long = {v: k for k, v in self.long_to_short.items()}
+        # Add some manual common ones just in case
+        short_to_long.update({'q': 'specific_humidity', 't': 'temperature', 'u': 'u_component_of_wind', 'v': 'v_component_of_wind', 'z': 'geopotential'})
+        
+        full_var_names = []
+        for v in requested_vars:
+            if v in short_to_long: full_var_names.append(short_to_long[v])
+            elif v in self.long_to_short: full_var_names.append(v)
+            else: full_var_names.append(v)
+
+        # Re-check which ones are level-based vs single-level
+        # We can simulate this or check file metadata, but for speed let's use a known list
+        level_candidates = ["u_component_of_wind", "v_component_of_wind", "temperature", "specific_humidity", "geopotential", "u", "v", "t", "q", "z"]
+        self.level_vars = [v for v in full_var_names if v in level_candidates]
+        self.single_vars = [v for v in full_var_names if v not in level_candidates]
+        
+        variable_lst = full_var_names
+        
+        # 1. Map all files by variable and year
+        self.var_files = {var: {} for var in variable_lst}
+        all_vars_years = []
+        
+        import re
         for variable in variable_lst:
-            file_list.extend(glob(f"{self.data_root}/{variable}/*"))
-        dataset = xr.open_mfdataset(
-            file_list,
-            combine="by_coords",
-            chunks={"time": 24},
-            # chunks={"time": 12, "lat": 128, "lon": 256},
-            # data_vars="minimal", coords="minimal",
-            # compat="override", join="override",
-            # combine_attrs="drop"
-        )
-        # dataset = dataset.drop_vars(["lat2d", "lon2d"])
+            if variable == 'mean_sea_level_pressure' or variable == 'msl':
+                # MSL is a special case: single large GRIB file
+                msl_path = "/hub_data3/seunghun/mean_sea_level_pressure.grib"
+                if osp.exists(msl_path):
+                    # We store it for all years requested
+                    for year in range(1979, 2020): # Covers expected range
+                        self.var_files[variable][year] = msl_path
+                    all_vars_years.append(set(range(1979, 2019))) 
+                else:
+                    print(f"Warning: MSL GRIB file not found at {msl_path}")
+                continue
 
+            var_years = set()
+            # First try data_root/variable
+            files = sorted(glob(f"{self.data_root}/{variable}/*"))
+            if not files:
+                # Then try data_root/data_split/variable
+                files = sorted(glob(f"{self.data_root}/{self.data_split}/{variable}/*"))
+                
+            for f in files:
+                year_match = re.search(r'(\d{4})', osp.basename(f))
+                if year_match:
+                    year = int(year_match.group(1))
+                    self.var_files[variable][year] = f
+                    var_years.add(year)
+            if var_years:
+                all_vars_years.append(var_years)
+            else:
+                print(f"Warning: No files found for variable {variable} in {self.data_root}")
+
+        # Use the intersection of years found for ALL variables
+        if all_vars_years:
+            years_found = set.intersection(*all_vars_years)
+        else:
+            years_found = set()
+
+        # Sort years and filter based on training_time
+        years_found = sorted(list(years_found))
         if isinstance(self.training_time, (list, tuple)) and len(self.training_time) == 2:
-            dataset = dataset.sel(time=slice(*self.training_time))
-            print(f"slice time: {self.training_time}, len: {len(dataset.time)}")
+            y_start, y_end = int(self.training_time[0]), int(self.training_time[1])
+            # Respect user order: if start > end, result is empty
+            years_found = [y for y in years_found if y_start <= y <= y_end]
+        
+        self.years = years_found
+        if not years_found:
+            self.total_time_len = 0
+            self.time_values = np.array([])
+            self.year_boundaries = {}
+            self.idx_to_year_local = {}
+            import pickle
+            norm_path = osp.join(osp.dirname(osp.abspath(__file__)), 'norm_stats.pkl')
+            if not osp.exists(norm_path): norm_path = 'norm_stats.pkl'
+            self.norm_stats = pickle.load(open(norm_path, 'rb'))
+            self.data = type('DummyData', (), {'time': np.array([])})()
+            return
+
+        # 2. Pre-calculate boundaries and level indices
+        # Optimization: Use lightweight netCDF4/xarray checks
+        from utils.utils import get_dist_info
+        rank, _ = get_dist_info()
+        
+        # Robust Level Sampling: Pick a variable likely to have levels
+        sample_var = "temperature" if "temperature" in variable_lst else self.level_vars[0] if self.level_vars else variable_lst[0]
+        sample_file = self.var_files[sample_var][years_found[0]]
+        
+        with h5py.File(sample_file, 'r') as f:
+            if levels == 'all':
+                self.level_indices = slice(None)
+            elif 'level' in f:
+                # h5py reads coordinates as datasets
+                file_levels = f['level'][:].tolist()
+                # Some files might have levels as bytes/strings or floats
+                file_levels = [str(int(l)) if isinstance(l, (int, float, np.integer, np.floating)) else l.decode() if isinstance(l, bytes) else str(l) for l in file_levels]
+                self.level_indices = [file_levels.index(str(l)) for l in levels if str(l) in file_levels]
+                if not self.level_indices:
+                    self.level_indices = slice(None)
+            else:
+                self.level_indices = slice(None)
+
+        self.year_boundaries = {}
+        all_time_values = []
+        current_offset = 0
+        
+        print(f"Initializing manual index (Rank {rank})...")
+        for year in years_found:
+            # Skip msl for boundary calculation if it's the only variable, 
+            # but usually it's mixed. Use the first non-msl variable found.
+            primary_var = None
+            for v in variable_lst:
+                if v not in ['mean_sea_level_pressure', 'msl']:
+                    primary_var = v
+                    break
+            if primary_var is None: primary_var = variable_lst[0]
+
+            f_path = self.var_files[primary_var][year]
+            if f_path.endswith('.grib'):
+                # Handle GRIB boundary (MSL only case)
+                ds_tmp = xr.open_dataset(f_path, engine='cfgrib')
+                y_len = len(ds_tmp.time)
+                all_time_values.append(ds_tmp.time.values)
+                ds_tmp.close()
+            else:
+                with h5py.File(f_path, 'r') as f:
+                    y_len = f['time'].shape[0]
+                    t_raw = f['time'][:]
+                    # Convert raw HDF5 time (usually int64/float64) to datetime64[ns]
+                    import pandas as pd
+                    t_pd = pd.to_datetime(t_raw)
+                    all_time_values.append(t_pd.values.astype('datetime64[ns]'))
+            self.year_boundaries[year] = (current_offset, current_offset + y_len)
+            current_offset += y_len
+
+        # 2.5 Special MSL Handling: Load requested slice into memory
+        if 'mean_sea_level_pressure' in variable_lst or 'msl' in variable_lst:
+            msl_var = 'mean_sea_level_pressure' if 'mean_sea_level_pressure' in variable_lst else 'msl'
+            print(f"Restoring specialized MSL loading for years {years_found}...")
+            msl_path = "/hub_data3/seunghun/mean_sea_level_pressure.grib"
+            ds_msl = xr.open_dataset(msl_path, engine='cfgrib')
             
-        # lat = dataset["latitude"] if "latitude" in dataset.coords else dataset["lat"]
-        # # 위도가 내림차순(90→-90)이면 한 방에 뒤집기
-        # if np.all(np.diff(lat.values) < 0):
-        #     dataset = dataset.isel({lat.name: slice(None, None, -1)})
+            # Find time indices in GRIB that match self.time_values
+            # time_values is now populated
+            self.total_time_len = current_offset
+            self.time_values = np.concatenate(all_time_values) if all_time_values else np.array([])
+            
+            # Slice MSL to the requested time range
+            msl_slice = ds_msl['msl'].sel(time=self.time_values, method='nearest').values
+            self.msl_mem_data = msl_slice.astype(np.float32)
+            
+            # Update mean/std if missing
+            msl_short = 'msl'
+            if msl_short not in self.norm_stats:
+                m, s = self.msl_mem_data.mean(), self.msl_mem_data.std()
+                print(f"Calculated MSL stats: mean={m}, std={s}")
+                self.norm_stats[msl_short] = (float(m), float(s))
+            
+            ds_msl.close()
+            print(f"MSL memory buffer initialized: {self.msl_mem_data.shape}")
 
-        # if 'level' != "all":
-        #     dataset = dataset.sel(level=np.array(levels))
-
-        # print("start persist")
-        # # dataset = dataset.chunk({"time": 12, "lat": 128, "lon": 256})
-        # dataset = dataset.persist() 
-        # print("end persist")
-
-
+        self.total_time_len = current_offset
+        self.time_values = np.concatenate(all_time_values) if all_time_values else np.array([])
         
-        # # Select correct variable key depending on storage
-        # if data_name in data_keys_map:
-        #     var_key = data_keys_map[data_name]
-        # else:
-        #     if isinstance(self.data_root, str) and self.data_root.endswith('.zarr'):
-        #         var_key = data_map.get(data_name, data_name)
-        #     else:
-        #         var_key = data_name
-        # arr = dataset.get(var_key)
-        # if arr is None:
-        #     # Fallback: try mapped name or common aliases
-        #     fallback_keys = []
-        #     if data_name in data_map:
-        #         fallback_keys.append(data_map[data_name])
-        #     # add a few common possibilities
-        #     if data_name == 't2m':
-        #         fallback_keys += ['t2m', '2m_temperature']
-        #     for k in fallback_keys:
-        #         tmp = dataset.get(k)
-        #         if tmp is not None:
-        #             arr = tmp
-        #             break
-        # assert arr is not None, f"Variable '{var_key}' not found in dataset. Available: {list(dataset.data_vars.keys())}"
-        # data = arr.values
-
-        self.level_vars = [name for name, var in dataset.data_vars.items() if "level" in var.dims]
-        self.single_vars = [name for name, var in dataset.data_vars.items() if "level" not in var.dims]
-
-
-        import pickle
-        self.norm_stats = pickle.load(open('norm_stats.pkl', 'rb'))
-        self.norm_level = np.array([(self.norm_stats[name][0], self.norm_stats[name][1]) for name in self.level_vars]).T
-        self.norm_single = np.array([(self.norm_stats[name][0], self.norm_stats[name][1]) for name in self.single_vars]).T
-        self.data = dataset
+        # O(1) Lookup: idx -> (year, local_idx)
+        self.idx_to_year_local = {}
+        for year, (start, end) in self.year_boundaries.items():
+            for i in range(start, end):
+                self.idx_to_year_local[i] = (year, i - start)
         
+        # Final variable sanity check
+        from utils.utils import get_dist_info
+        rank, _ = get_dist_info()
+        if rank == 0:
+            print(f"Dataset mapped: {len(self.level_vars)} level vars, {len(self.single_vars)} single vars.")
+            print(f"Total time steps: {self.total_time_len}")
+
+        class DummyData:
+            def __init__(self, time_len):
+                self.time = np.arange(time_len)
+        self.data = DummyData(self.total_time_len)
+
+    def _get_vars_sequences(self, var_names, global_indices):
+        """Ultra-fast multi-variable fetcher (Extreme-HT).
+        Uses pre-allocated buffers and direct Variable handle caching.
+        """
+        if isinstance(global_indices, torch.Tensor):
+            global_indices = global_indices.numpy()
+            
+        # 1. Fast Contiguity Check (Significant for Prefetching)
+        is_cont = len(global_indices) > 1 and (global_indices[-1] - global_indices[0] == len(global_indices) - 1)
+        
+        # 2. Optimized Metadata & Grouping
+        indices_by_year = {}
+        if is_cont:
+            # Fast Path: Use year boundaries to find overlaps
+            g_start, g_end = global_indices[0], global_indices[-1]
+            for year, (y_start, y_end) in self.year_boundaries.items():
+                # overlap between [g_start, g_end] and [y_start, y_end-1]
+                ov_s = max(g_start, y_start)
+                ov_e = min(g_end, y_end - 1)
+                if ov_s <= ov_e:
+                    # (buf_start, local_start, count)
+                    indices_by_year[year] = (ov_s - g_start, ov_s - y_start, ov_e - ov_s + 1)
+        else:
+            # Slow Path: Fallback to per-index grouping for random access
+            for i, idx in enumerate(global_indices):
+                year, local_idx = self.idx_to_year_local[idx]
+                if year not in indices_by_year: indices_by_year[year] = []
+                indices_by_year[year].append((local_idx, i))
+
+        # 3. Determine output shape and pre-allocate
+        # Robustly pick a non-GRIB sample variable for geometry/metadata
+        sample_var = None
+        for vn in var_names:
+            if vn not in ['mean_sea_level_pressure', 'msl']:
+                sample_var = vn
+                break
+        
+        if sample_var is not None:
+            sample_year = next(iter(indices_by_year.keys()))
+            s_path = self.var_files[sample_var][sample_year]
+            vk = (sample_var, s_path)
+            
+            if vk not in self._nc_var_cache:
+                if s_path not in self._nc_file_cache:
+                    self._nc_file_cache[s_path] = h5py.File(s_path, 'r')
+                vh = self._nc_file_cache[s_path][self.long_to_short[sample_var]]
+                self._nc_var_cache[vk] = vh
+            
+            v_meta = self._nc_var_cache[vk]
+            is_level = sample_var in self.level_vars
+            H, W = v_meta.shape[-2:]
+            L = len(self.level_indices) if not isinstance(self.level_indices, slice) else v_meta.shape[1]
+            out_shape = (len(global_indices), L, H, W) if is_level else (len(global_indices), H, W)
+        else:
+            # Only MSL or GRIB variables requested
+            vn_msl = var_names[0]
+            if hasattr(self, 'msl_mem_data'):
+                H, W = self.msl_mem_data.shape[-2:]
+                out_shape = (len(global_indices), H, W)
+            else:
+                # Should not happen as MSL is loaded in __init__
+                raise ValueError(f"No non-GRIB variables found and MSL buffer missing for {var_names}")
+
+        # Defensive check
+        if np.prod(out_shape, dtype=np.int64) > 100 * 10**9:
+            raise ValueError(f"Abnormal data shape detected: {out_shape}. This usually indicates file handle corruption in DDP.")
+
+        # 4. Fetching with Vectorized Block Reads
+        final_results = {vn: np.empty(out_shape, dtype=np.float32) for vn in var_names}
+        
+        for vn in var_names:
+            if (vn == 'mean_sea_level_pressure' or vn == 'msl') and hasattr(self, 'msl_mem_data'):
+                # Fast Path for MSL (Memory)
+                m, s = self.norm_stats['msl']
+                msl_data = self.msl_mem_data[global_indices]
+                final_results[vn] = (msl_data - m) / s
+                continue
+
+            tf = self.raw_transforms[vn]
+            v_is_level = vn in self.level_vars
+            
+            for year, info in indices_by_year.items():
+                f_path = self.var_files[vn][year]
+                if (vn, f_path) not in self._nc_var_cache:
+                    if f_path not in self._nc_file_cache:
+                        self._nc_file_cache[f_path] = h5py.File(f_path, 'r')
+                    self._nc_var_cache[(vn, f_path)] = self._nc_file_cache[f_path][self.long_to_short[vn]]
+                vh = self._nc_var_cache[(vn, f_path)]
+
+                if is_cont:
+                    buf_start, local_start, count = info
+                    # Large Chunk I/O: 10,000 steps (~15GB) is safe for this 500GB system.
+                    # This maximizes sequential disk bandwidth.
+                    IO_CHUNK = 10000 
+                    for s in range(0, count, IO_CHUNK):
+                        n = min(IO_CHUNK, count - s)
+                        raw = vh[local_start+s : local_start+s+n] # Contiguous Read
+                        
+                        # In-place transform
+                        df = raw.astype(np.float32)
+                        if tf['scale'] != 1.0: df *= tf['scale']
+                        if tf['offset'] != 0.0: df += tf['offset']
+                        
+                        # Fast shape adaptation & placement
+                        if v_is_level:
+                            df = df[:, np.newaxis] if df.ndim == 3 else df[:, self.level_indices]
+                            final_results[vn][buf_start+s : buf_start+s+n] = df
+                        else:
+                            final_results[vn][buf_start+s : buf_start+s+n] = (df[:,0] if df.ndim == 4 else df)
+                else:
+                    # Random access fallback
+                    l_ids, b_poses = zip(*info)
+                    IO_CHUNK = 1000 if not v_is_level else 100
+                    for i_s in range(0, len(l_ids), IO_CHUNK):
+                        i_e = min(i_s + IO_CHUNK, len(l_ids))
+                        c_ids, c_bps = l_ids[i_s:i_e], b_poses[i_s:i_e]
+                        raw = vh[list(c_ids)]
+                        df = raw.astype(np.float32)
+                        if tf['scale'] != 1.0: df *= tf['scale']
+                        if tf['offset'] != 0.0: df += tf['offset']
+                        if v_is_level:
+                            df = df[:, np.newaxis] if df.ndim == 3 else df[:, self.level_indices]
+                        else:
+                            df = df[:, 0] if df.ndim == 4 else df
+                        for j, bp in enumerate(c_bps): final_results[vn][bp] = df[j]
+
+        return final_results
+
+    def _get_var_sequence(self, var_name, global_indices):
+        """Deprecated: Use _get_vars_sequences for better throughput."""
+        res_dict = self._get_vars_sequences([var_name], global_indices)
+        return res_dict[var_name]
+            
     def _prefetch_data(self):
-        """Preload all data into memory for faster access."""
-        print("Prefetching all data into memory...")
+        """Preload all data into memory for faster access (h5py optimized)."""
+        if self.total_time_len == 0: return
+
+        import tqdm
+        print(f"Prefetching all data into memory ({self.total_time_len} time steps)...")
+        self.prefetched_data = {}
         
-        # # Get all valid time indices
-        # all_indices = []
-        # for i in range(len(self.valid_idx)):
-        #     base_idx = self.valid_idx[i]
-        #     # Collect all indices needed for this sample
-        #     sample_indices = []
-        #     sample_indices.extend(base_idx + self.idx_in)
-        #     sample_indices.extend(base_idx + self.idx_out)
-        #     all_indices.extend(sample_indices)
-        
-        # Get all time indices (entire dataset)
-        total_time_len = len(self.data.time)
-        all_indices = list(range(total_time_len))
-        
-        print(f"Prefetching {total_time_len} time steps...")
-        
-        # Preload level variables
-        level_data = {}
-        for var_name in self.level_vars:
-            print(f"Prefetching {var_name}...")
-            level_data[var_name] = torch.tensor(
-                self.data[var_name].to_numpy()
-            )
-        
-        # Preload single variables  
-        single_data = {}
-        for var_name in self.single_vars:
-            print(f"Prefetching {var_name}...")
-            single_data[var_name] = torch.tensor(
-                self.data[var_name].to_numpy()
-            )
-        
-        # Store prefetched data with simple index mapping
-        self.prefetched_data = {
-            'level_data': level_data,
-            'single_data': single_data,
-            'time_indices': all_indices,
-            # 'index_map': {idx: idx for idx in all_indices}  # Direct mapping since we have all indices
-        }
-        
+        all_time_steps = np.arange(self.total_time_len)
+        all_fetch_vars = list(set(self.level_vars + self.single_vars + ["2m_temperature"]))
+
+        pbar = tqdm.tqdm(all_fetch_vars, desc="Prefetching vars")
+        for var_name in pbar:
+            pbar.set_description(f"Prefetching {var_name}")
+            # Load the entire time series into a single NumPy array
+            res = self._get_vars_sequences([var_name], all_time_steps)
+            self.prefetched_data[var_name] = res[var_name]
+            
         print("Data prefetching completed!")
 
     # def _augment_seq(self, seqs, crop_scale=0.96):
@@ -379,91 +703,58 @@ class WeatherBenchDataset(Dataset):
         return self.valid_idx.shape[0]
 
     def __getitem__(self, index):
-        index = self.valid_idx[index]
+        real_idx = self.valid_idx[index]
+        index = real_idx
         
-        if self.prefetch_all and self.prefetched_data is not None:
-            
-            # Get data for input indices
-            time_idx = index + self.idx_in
-            # prefetch_idx = self.prefetched_data[time_idx]
-            prefetch_idx = time_idx
-            
-            
-            # Level variables
-            level_data_sample = []
-            for var_name in self.level_vars:
-                level_data_sample.append((self.prefetched_data['level_data'][var_name][prefetch_idx] - self.norm_stats[var_name][0]) / self.norm_stats[var_name][1])
-            
-            # Single variables
-            single_data_sample = []
-            for var_name in self.single_vars:
-                append_data = self.prefetched_data['single_data'][var_name]
-                if append_data.ndim == 2:
-                    append_data = append_data[None, :, :].repeat(len(prefetch_idx), 1, 1)
-                else:
-                    append_data = append_data[prefetch_idx, :]
-                single_data_sample.append((append_data - self.norm_stats[var_name][0]) / self.norm_stats[var_name][1])
-            
-            data_level = torch.stack(level_data_sample)
-            data_single = torch.stack(single_data_sample)
-
-
-            # Get labels for output indices
-            time_idx = index + self.idx_out
-            # prefetch_idx = self.prefetched_data[time_idx]
-            prefetch_idx = time_idx
-
-            # Level variables
-            level_data_sample = []
-            for var_name in self.level_vars:
-                level_data_sample.append((self.prefetched_data['level_data'][var_name][prefetch_idx] - self.norm_stats[var_name][0]) / self.norm_stats[var_name][1])
-            
-            # Single variables
-            single_data_sample = []
-            for var_name in self.single_vars:
-                append_data = self.prefetched_data['single_data'][var_name]
-                if append_data.ndim == 2:
-                    append_data = append_data[None, :, :].repeat(len(prefetch_idx), 1, 1)
-                else:
-                    append_data = append_data[prefetch_idx, :]
-                single_data_sample.append((append_data - self.norm_stats[var_name][0]) / self.norm_stats[var_name][1])
-            
-            labels_level = torch.stack(level_data_sample)
-            labels_single = torch.stack(single_data_sample)
-            
-        else:
-            # Original lazy loading
-            ## level data shaep = feat, time, level, lat, lon
-            ## single data shaep = feat, time, lat, lon
-            data_level = torch.tensor((self.data[self.level_vars].isel(time=index+self.idx_in).to_array().to_numpy() - self.norm_level[0][:,None,None,None,None]) / self.norm_level[1][:,None,None,None,None])
-            data_single = torch.tensor((self.data[self.single_vars].isel(time=index+self.idx_in).to_array().to_numpy() - self.norm_single[0][:,None,None,None]) / self.norm_single[1][:,None,None,None])
-            labels_level = torch.tensor((self.data[self.level_vars].isel(time=index+self.idx_out).to_array().to_numpy() - self.norm_level[0][:,None,None,None,None]) / self.norm_level[1][:,None,None,None,None])
-            labels_single = torch.tensor((self.data[self.single_vars].isel(time=index+self.idx_out).to_array().to_numpy() - self.norm_single[0][:,None,None,None]) / self.norm_single[1][:,None,None,None])
-        
-        F, T, L, H, W = data_level.shape
-        # print(data_level.shape, data_single.shape, labels_level.shape, labels_single.shape)
-
-        data = torch.cat([data_level.permute(1, 0, 2, 3, 4).reshape(-1, F*L, H, W), data_single.permute(1, 0, 2, 3)], dim=1).float()
-        labels = torch.cat([labels_level.permute(1, 0, 2, 3, 4).reshape(-1, F*L, H, W), labels_single.permute(1, 0, 2, 3)], dim=1).float()
-        labels = labels[:,[65]]
-        
-        # Extract time information from both input and output timestamps
-        import pandas as pd
-        
-        # Input time information
+        # 1. Fetching (Prefetch support)
         input_time_indices = index + self.idx_in
-        input_times = self.data.time.values[input_time_indices]
-        input_times_pd = pd.to_datetime(input_times)
-        input_time_of_day = torch.tensor([t.hour for t in input_times_pd], dtype=torch.float32)
-        input_time_of_year = torch.tensor([t.dayofyear - 1 for t in input_times_pd], dtype=torch.float32)
-        
-        # Output time information
         output_time_indices = index + self.idx_out
-        output_times = self.data.time.values[output_time_indices]
-        output_times_pd = pd.to_datetime(output_times)
-        output_time_of_day = torch.tensor([t.hour for t in output_times_pd], dtype=torch.float32)
-        output_time_of_year = torch.tensor([t.dayofyear - 1 for t in output_times_pd], dtype=torch.float32)
+        all_input_vars = self.level_vars + self.single_vars
+
+        if self.prefetch_all and hasattr(self, 'prefetched_data') and self.prefetched_data:
+            input_data_dict = {v: self.prefetched_data[v][input_time_indices] for v in all_input_vars}
+            output_data_dict = {"2m_temperature": self.prefetched_data["2m_temperature"][output_time_indices]}
+        else:
+            # One-Pass Fetching from disk
+            input_data_dict = self._get_vars_sequences(all_input_vars, input_time_indices)
+            output_data_dict = self._get_vars_sequences(["2m_temperature"], output_time_indices)
+
+        # 2. Dynamic Pre-allocation (No-copy)
+        T_in = input_data_dict[all_input_vars[0]].shape[0]
+        H, W = input_data_dict[all_input_vars[0]].shape[-2:]
         
+        # Calculate true channel count from actually fetched data
+        total_C = 0
+        for v in all_input_vars:
+            d = input_data_dict[v]
+            total_C += d.shape[1] if d.ndim == 4 else 1
+            
+        input_np = np.empty((T_in, total_C, H, W), dtype=np.float32)
+        
+        # Fast filling (Directly fill pre-allocated buffer)
+        c_ptr = 0
+        for v in self.level_vars:
+            v_data = input_data_dict[v]
+            L = v_data.shape[1] if v_data.ndim == 4 else 1
+            input_np[:, c_ptr:c_ptr+L] = v_data.reshape(T_in, L, H, W)
+            c_ptr += L
+        
+        for v in self.single_vars:
+            v_data = input_data_dict[v]
+            # Use L to handle potential singleton level dims in "single" variables
+            L = v_data.shape[1] if v_data.ndim == 4 else 1
+            input_np[:, c_ptr:c_ptr+L] = v_data.reshape(T_in, L, H, W)
+            c_ptr += L
+            
+        data = torch.from_numpy(input_np)
+        labels = torch.from_numpy(output_data_dict["2m_temperature"]).unsqueeze(1) # (T_out, 1, H, W)
+
+        # 3. Features
+        input_time_of_day = torch.from_numpy(self.hour_features[input_time_indices])
+        input_time_of_year = torch.from_numpy(self.day_features[input_time_indices])
+        output_time_of_day = torch.from_numpy(self.hour_features[output_time_indices])
+        output_time_of_year = torch.from_numpy(self.day_features[output_time_indices])
+
         return data, labels, (input_time_of_day, input_time_of_year, output_time_of_day, output_time_of_year)
 
 
@@ -520,7 +811,7 @@ def load_data(batch_size,
                                     time_interval=time_interval, levels=levels, use_augment=False,
                                     mean=train_set.mean,
                                     std=train_set.std,
-                                    prefetch_all=prefetch_all)
+                                    prefetch_all=prefetch_all) # User now wants Val prefetch too
     test_set = WeatherBenchDataset(weather_dataroot,
                                     data_name, data_split=data_split,
                                     training_time=test_time,
@@ -529,13 +820,14 @@ def load_data(batch_size,
                                     time_interval=time_interval, levels=levels, use_augment=False,
                                     mean=train_set.mean,
                                     std=train_set.std,
-                                    prefetch_all=prefetch_all)
+                                    prefetch_all=False) # Keep Test disk-based (likely empty range anyway)
 
     dataloader_train = create_loader(train_set,
                                      batch_size=batch_size,
                                      shuffle=True, is_training=True,
                                      pin_memory=True, drop_last=drop_last,
                                      num_workers=num_workers,
+                                     prefetch_factor=3,
                                      distributed=distributed, use_prefetcher=use_prefetcher)
     dataloader_vali = create_loader(vali_set,
                                     batch_size=val_batch_size,

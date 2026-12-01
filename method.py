@@ -39,6 +39,27 @@ class Base_method(l.LightningModule):
         # optional reconstruction criterion for methods that use it
         self.rec_criterion = make_loss(args.get('rec_loss', 'mse'))
         self.test_outputs = []
+        
+        # 1. WRMSE Weight Cache (Resolution-Agnostic)
+        self._lat_weights_dict = {}
+        
+        # 2. Add wrmse to metric list if not present
+        if 'wrmse' not in self.metric_list:
+            self.metric_list.append('wrmse')
+
+        # Ensure a safe default for inr_chunk to prevent OOM in validation
+        if 'inr_chunk' not in self.hparams or self.hparams.inr_chunk is None:
+            self.hparams.inr_chunk = 65536
+
+    def get_lat_weights(self, H, device):
+        """Generates or retrieves cached latitude weights for resolution H."""
+        if H not in self._lat_weights_dict:
+            lats = np.linspace(90, -90, H)
+            w = np.cos(np.deg2rad(lats))
+            w = w / np.mean(w)
+            self._lat_weights_dict[H] = torch.from_numpy(w).float().to(device)
+        return self._lat_weights_dict[H].to(device)
+
 
     def _build_model(self):
         raise NotImplementedError
@@ -66,6 +87,11 @@ class Base_method(l.LightningModule):
                 scheduler.step()
             else:
                 scheduler.step(metric)
+    
+    def setup(self, stage=None):
+        """Called on every rank after DDP initialization."""
+        pass
+
 
     def forward(self, batch):
         NotImplementedError
@@ -257,6 +283,52 @@ class WINDY(Base_method):
                 loss = self._masked_loss(pred_y, batch_y, self.criterion)
             else:
                 loss = self.criterion(pred_y, batch_y)
+            
+            # WRMSE monitoring for training (on-the-fly)
+            with torch.no_grad():
+                # Denormalization parameters
+                m, s = self.hparams.test_mean, self.hparams.test_std
+                if isinstance(m, (list, tuple, np.ndarray)) and len(m) > 0: m = m[0]
+                if isinstance(s, (list, tuple, np.ndarray)) and len(s) > 0: s = s[0]
+                if torch.is_tensor(m): m = m.item()
+                if torch.is_tensor(s): s = s.item()
+                m, s = float(m), float(s)
+                
+                if isinstance(pred_y, dict) and 'mask' in pred_y:
+                    # Case A: Masked (Sampled) Mode - p_un is (N, Q, C)
+                    p_un = pred_y['pred']
+                    mask_flat = pred_y['mask'] # (HW,) bool
+                    
+                    # Target Sampling: (B, T, C, H, W) -> (BT, Q, C)
+                    B_y, T_y, C_y, H_y, W_y = batch_y.shape
+                    t_un = batch_y.reshape(B_y * T_y, C_y, H_y, W_y)
+                    t_un = t_un.permute(0, 2, 3, 1).reshape(B_y * T_y, H_y * W_y, C_y)
+                    t_un = t_un[:, mask_flat, :]
+                    
+                    p_un = p_un * s + m
+                    t_un = t_un * s + m
+                    
+                    # Masked Latitude Weights: (H,) -> (HW,) -> (Q,)
+                    w_lat = self.get_lat_weights(H_y, p_un.device)
+                    w_grid = w_lat[:, None].expand(H_y, W_y).reshape(-1)
+                    w_q = w_grid[mask_flat].view(1, -1, 1) # (1, Q, 1)
+                    
+                    train_wrmse = torch.sqrt(torch.mean( w_q * (p_un - t_un)**2 ))
+                else:
+                    # Case B: Grid Mode - p_un is (B, T, C, H, W)
+                    p_un = pred_y['pred'] if isinstance(pred_y, dict) else pred_y
+                    t_un = batch_y
+                    p_un = p_un * s + m
+                    t_un = t_un * s + m
+                    
+                    # Robust Latitude Weights: (H,) -> (H, 1)
+                    curr_H = p_un.shape[-2]
+                    w = self.get_lat_weights(curr_H, p_un.device)
+                    # Broadcast w[:, None] (H, 1) against (..., H, W)
+                    train_wrmse = torch.sqrt(torch.mean( (w[:, None]) * (p_un - t_un)**2 ))
+
+                self.log('train_wrmse', train_wrmse, on_step=True, on_epoch=True, prog_bar=True)
+                
             self.log('train_loss', loss, on_step=True, on_epoch=True, prog_bar=True)
             return loss
 
@@ -287,7 +359,46 @@ class WINDY(Base_method):
                     loss = self._masked_loss(pred_y, batch_y, self.criterion)
                 else:
                     loss = self.criterion(pred_y, batch_y)
-                self.log('val_loss', loss, on_step=False, on_epoch=True, prog_bar=True)
+                
+                with torch.no_grad():
+                    # Denormalization parameters
+                    m, s = self.hparams.test_mean, self.hparams.test_std
+                    if isinstance(m, (list, tuple, np.ndarray)) and len(m) > 0: m = m[0]
+                    if isinstance(s, (list, tuple, np.ndarray)) and len(s) > 0: s = s[0]
+                    if torch.is_tensor(m): m = m.item()
+                    if torch.is_tensor(s): s = s.item()
+                    m, s = float(m), float(s)
+                    
+                    if isinstance(pred_y, dict) and 'mask' in pred_y:
+                        # Case A: Masked (Sampled) Mode
+                        p_un = pred_y['pred']
+                        mask_flat = pred_y['mask']
+                        B_y, T_y, C_y, H_y, W_y = batch_y.shape
+                        target = batch_y.reshape(B_y * T_y, C_y, H_y, W_y)
+                        target_flat = target.permute(0, 2, 3, 1).reshape(B_y * T_y, H_y * W_y, C_y)
+                        t_un = target_flat[:, mask_flat, :]
+                        
+                        p_un = p_un * s + m
+                        t_un = t_un * s + m
+                        
+                        w_lat = self.get_lat_weights(H_y, p_un.device)
+                        w_grid = w_lat[:, None].expand(H_y, W_y).reshape(-1)
+                        w_q = w_grid[mask_flat].view(1, -1, 1)
+                        
+                        val_wrmse = torch.sqrt(torch.mean( w_q * (p_un - t_un)**2 ))
+                    else:
+                        # Case B: Grid Mode
+                        p_un = pred_y['pred'] if isinstance(pred_y, dict) else pred_y
+                        t_un = batch_y
+                        p_un = p_un * s + m
+                        t_un = t_un * s + m
+                        
+                        curr_H = p_un.shape[-2]
+                        w = self.get_lat_weights(curr_H, p_un.device)
+                        val_wrmse = torch.sqrt(torch.mean( (w[:, None]) * (p_un - t_un)**2 ))
+                    
+                    self.log('val_loss', loss, on_step=False, on_epoch=True, prog_bar=True)
+                    self.log('val_wrmse', val_wrmse, on_step=False, on_epoch=True, prog_bar=True)
                 return loss
 
     def test_step(self, batch, batch_idx):
@@ -314,3 +425,30 @@ class WINDY(Base_method):
                 outputs = {'inputs': batch_x.cpu().numpy(), 'preds': pred.detach().cpu().numpy(), 'trues': batch_y.cpu().numpy()}
                 self.test_outputs.append(outputs)
                 return outputs
+
+    def on_validation_epoch_end(self):
+        """Log extra metrics to wandb at the end of validation."""
+        pass # lightning handles aggregated logging via self.log(on_epoch=True)
+
+    def on_test_epoch_end(self):
+        results_all = {}
+        for k in self.test_outputs[0].keys():
+            results_all[k] = np.concatenate([batch[k] for batch in self.test_outputs], axis=0)
+        
+        eval_res, eval_log = metric(results_all['preds'], results_all['trues'],
+            self.hparams.test_mean, self.hparams.test_std, metrics=self.metric_list, 
+            channel_names=self.channel_names, spatial_norm=self.spatial_norm,
+            threshold=self.hparams.get('metric_threshold', None), lat_weights=self.lat_weights.cpu().numpy())
+        
+        results_all['metrics'] = np.array([eval_res.get('mae', 0), eval_res.get('mse', 0), eval_res.get('wrmse', 0)])
+
+        if self.trainer.is_global_zero:
+            print_log(f"Epoch {self.current_epoch} Evaluation: " + eval_log)
+            # Log all eval metrics to wandb via Lightning logger
+            for k, v in eval_res.items():
+                self.log(f'val_{k}', v, sync_dist=True)
+
+            folder_path = check_dir(osp.join(self.hparams.save_dir, 'saved'))
+            for np_data in ['metrics', 'inputs', 'trues', 'preds']:
+                np.save(osp.join(folder_path, np_data + '.npy'), results_all[np_data])
+        return results_all

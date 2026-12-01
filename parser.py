@@ -24,9 +24,9 @@ def create_parser():
                         help='Metrics to evaluate model performance (default: mse mae rmse)')
 
     # dataset parameters
-    parser.add_argument('--batch_size', '-b', default=4, type=int, help='Training batch size')
-    parser.add_argument('--val_batch_size', '-vb', default=20, type=int, help='Validation batch size')
-    parser.add_argument('--num_workers', default=8, type=int)
+    parser.add_argument('--batch_size', '-b', default=8, type=int, help='Training batch size')
+    parser.add_argument('--val_batch_size', '-vb', default=8, type=int, help='Validation batch size')
+    parser.add_argument('--num_workers', default=4, type=int)
     parser.add_argument('--data_root', default='/hub_data3/seunghun')
     parser.add_argument('--dataname', '-d', default='weather_all_1_40625', type=str,
                         choices=['weather', 'weather_t2m_5_625', 'weather_mv_4_28_s6_5_625', 'weather_mv_4_4_s6_5_625',
@@ -52,7 +52,7 @@ def create_parser():
                         
     parser.add_argument('--train_time', nargs=2, type=str, default=['2015','2015'],
                         help='Train time range [start end] (e.g., 2010 2010)')
-    parser.add_argument('--val_time', nargs=2, type=str, default=['2016','2015'],
+    parser.add_argument('--val_time', nargs=2, type=str, default=['2016','2016'],
                         help='Validation time range [start end]')
     parser.add_argument('--test_time', nargs=2, type=str, default=['2017','2016'],
                         help='Test time range [start end]')
@@ -185,7 +185,8 @@ def create_parser():
                         help='Whether to set the weight decay of bias and bn to 0')
 
     # lightning
-    parser.add_argument('--gpus', nargs='+', default=[0], type=int)
+    parser.add_argument('--gpus', nargs='+', default=['0'], type=str,
+                        help='GPU ID(s) to use (e.g., 0 1 2), or number of GPUs (e.g., 2), or "all"')
     parser.add_argument('--metric_for_bestckpt', default='val_loss', type=str)
     parser.add_argument('--ckpt_path', default=None, type=str)
     parser.add_argument('--wandb_project', type=str, default='WINDY',

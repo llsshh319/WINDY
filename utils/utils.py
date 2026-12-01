@@ -56,13 +56,17 @@ def measure_throughput(model, input_dummy):
 
 
 def get_dist_info() -> Tuple[int, int]:
+    import os
     if dist.is_available() and dist.is_initialized():
         rank = dist.get_rank()
         world_size = dist.get_world_size()
-    else:
-        rank = 0
-        world_size = 1
-    return rank, world_size
+        return rank, world_size
+    
+    # Check for Lightning/Torch env vars
+    if 'RANK' in os.environ and 'WORLD_SIZE' in os.environ:
+        return int(os.environ['RANK']), int(os.environ['WORLD_SIZE'])
+        
+    return 0, 1
 
 def worker_init(worker_id, worker_seeding='all'):
     worker_info = torch.utils.data.get_worker_info()
@@ -74,8 +78,15 @@ def worker_init(worker_id, worker_seeding='all'):
         np.random.seed(seed % (2 ** 32 - 1))
     else:
         assert worker_seeding in ('all', 'part')
-        # random / torch seed already called in dataloader iter class w/ worker_info.seed
-        # to reproduce some old results (same seed + hparam combo), partial seeding
+        
+    # EXTREME-HT: Clear and close inherited file handles in worker processes
+    # This prevents the "1EB OOM" and NetCDF handle corruption in DDP
+    dataset = worker_info.dataset
+    if hasattr(dataset, 'clear_cache'):
+        dataset.clear_cache()
+    elif hasattr(dataset, 'dataset') and hasattr(dataset.dataset, 'clear_cache'):
+        # handle Subset/Wrapper datasets
+        dataset.dataset.clear_cache()
         # is required (skip numpy re-seed)
         if worker_seeding == 'all':
             np.random.seed(worker_info.seed % (2 ** 32 - 1))
@@ -97,20 +108,21 @@ def create_loader(dataset,
                   fp16=False,
                   collate_fn=None,
                   persistent_workers=True,
-                  worker_seeding='all'):
+                  worker_seeding='all',
+                  **kwargs):
     sampler = None
-    # Only create distributed samplers if torch.distributed is initialized
-    dist_ready = torch.distributed.is_available() and torch.distributed.is_initialized()
-    if distributed and dist_ready and not isinstance(dataset, torch.utils.data.IterableDataset):
+    # Only create distributed samplers if requested
+    if distributed and not isinstance(dataset, torch.utils.data.IterableDataset):
+        from utils.utils import get_dist_info
+        rank, world_size = get_dist_info()
         if is_training:
             if num_aug_repeats:
                 sampler = RepeatAugSampler(dataset, num_repeats=num_aug_repeats)
             else:
-                sampler = torch.utils.data.distributed.DistributedSampler(dataset)
+                sampler = torch.utils.data.distributed.DistributedSampler(dataset, num_replicas=world_size, rank=rank)
         else:
-            # This will add extra duplicate entries to result in equal num
-            # of samples per-process, will slightly alter validation results
-            sampler = OrderedDistributedSampler(dataset)
+            sampler = OrderedDistributedSampler(dataset, num_replicas=world_size, rank=rank)
+        print(f"DEBUG: Created {'training' if is_training else 'validation'} sampler for rank {rank}/{world_size}")
     else:
         assert num_aug_repeats==0, "RepeatAugment is not supported in non-distributed or IterableDataset"
 
@@ -129,6 +141,8 @@ def create_loader(dataset,
         worker_init_fn=partial(worker_init, worker_seeding=worker_seeding),
         persistent_workers=persistent_workers
     )
+    if num_workers > 0:
+        loader_args['prefetch_factor'] = kwargs.get('prefetch_factor', 2)
     try:
         loader = loader_class(dataset, **loader_args)
     except TypeError:
@@ -163,8 +177,10 @@ class PrefetchLoader:
             std = expand_to_chs(std, channels)
             normalization_shape = (1, channels, 1, 1)
 
-            self.mean = torch.tensor([x * 255 for x in mean]).cuda().view(normalization_shape)
-            self.std = torch.tensor([x * 255 for x in std]).cuda().view(normalization_shape)        
+            # Use current device for means and stds in DDP
+            current_device = torch.cuda.current_device()
+            self.mean = torch.tensor([x * 255 for x in mean]).to(current_device).view(normalization_shape)
+            self.std = torch.tensor([x * 255 for x in std]).to(current_device).view(normalization_shape)        
             if fp16:
                 self.mean = self.mean.half()
                 self.std = self.std.half()
@@ -175,10 +191,19 @@ class PrefetchLoader:
         stream = torch.cuda.Stream()
         first = True
 
-        for next_input, next_target in self.loader:
+        for batch in self.loader:
             with torch.cuda.stream(stream):
+                # Handle flexible batch sizes (2 items: x, y | 3 items: x, y, time)
+                if len(batch) == 3:
+                    next_input, next_target, next_extra = batch
+                    next_extra = [t.cuda(non_blocking=True) if torch.is_tensor(t) else t for t in next_extra]
+                else:
+                    next_input, next_target = batch
+                    next_extra = None
+
                 next_input = next_input.cuda(non_blocking=True)
                 next_target = next_target.cuda(non_blocking=True)
+                
                 if self.fp16:
                     if self.mean is not None:
                         next_input = next_input.half().sub_(self.mean).div_(self.std)
@@ -195,15 +220,22 @@ class PrefetchLoader:
                         next_target = next_target.float()
 
             if not first:
-                yield input, target
+                if extra is not None:
+                    yield input, target, extra
+                else:
+                    yield input, target
             else:
                 first = False
 
             torch.cuda.current_stream().wait_stream(stream)
             input = next_input
             target = next_target
+            extra = next_extra
 
-        yield input, target
+        if extra is not None:
+            yield input, target, extra
+        else:
+            yield input, target
 
     def __len__(self):
         return len(self.loader)

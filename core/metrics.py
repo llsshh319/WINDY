@@ -45,6 +45,17 @@ def RMSE(pred, true, spatial_norm=False):
         return np.sqrt(np.mean((pred-true)**2 / norm, axis=(0, 1)).sum())
 
 
+def WRMSE(pred, true, lat_weights):
+    """Latitude-Weighted Root Mean Square Error.
+    lat_weights should be normalized so that its mean is 1.0.
+    shape of lat_weights: (H,)
+    """
+    # Reshape weights for broadcasting: (1, 1, 1, H, 1)
+    w = lat_weights.reshape(1, 1, 1, -1, 1)
+    mse = np.mean(w * (pred - true)**2)
+    return np.sqrt(mse)
+
+
 def PSNR(pred, true, min_max_norm=True):
     """Peak Signal-to-Noise Ratio.
 
@@ -168,7 +179,7 @@ class LPIPS(torch.nn.Module):
 
 def metric(pred, true, mean=None, std=None, metrics=['mae', 'mse'],
            clip_range=[0, 1], channel_names=None,
-           spatial_norm=False, return_log=True, threshold=74.0):
+           spatial_norm=False, return_log=True, threshold=74.0, lat_weights=None):
     """The evaluation function to output metrics.
 
     Args:
@@ -190,10 +201,20 @@ def metric(pred, true, mean=None, std=None, metrics=['mae', 'mse'],
         true = true * std + mean
     eval_res = {}
     eval_log = ""
-    allowed_metrics = ['mae', 'mse', 'rmse', 'ssim', 'psnr', 'snr', 'lpips', 'pod', 'sucr', 'csi']
+    allowed_metrics = ['mae', 'mse', 'rmse', 'wrmse', 'ssim', 'psnr', 'snr', 'lpips', 'pod', 'sucr', 'csi']
     invalid_metrics = set(metrics) - set(allowed_metrics)
     if len(invalid_metrics) != 0:
         raise ValueError(f'metric {invalid_metrics} is not supported.')
+    
+    if 'wrmse' in metrics:
+        if lat_weights is None:
+            # Fallback: estimate weights if not provided (assume H is 4th dim)
+            H = pred.shape[-2]
+            lats = np.linspace(90, -90, H)
+            lat_weights = np.cos(np.deg2rad(lats))
+            lat_weights = lat_weights / np.mean(lat_weights)
+        eval_res['wrmse'] = WRMSE(pred, true, lat_weights)
+
     if isinstance(channel_names, list):
         assert pred.shape[2] % len(channel_names) == 0 and len(channel_names) > 1
         c_group = len(channel_names)

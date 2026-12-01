@@ -12,7 +12,7 @@ import lightning as l
 from method import WINDY
 from dataloader import get_dataset
 from utils.callbacks import SetupCallback, EpochEndCallback, BestCheckpointCallback
-from utils.utils import measure_throughput
+from utils.utils import measure_throughput, get_dist_info
 from lightning import seed_everything, Trainer
 import lightning.pytorch.callbacks as lc
 from lightning.pytorch.loggers import WandbLogger
@@ -41,39 +41,121 @@ class BaseExperiment(object):
     """The basic class of PyTorch training and evaluation."""
 
     def __init__(self, args, dataloaders=None, strategy='auto'):
-        """Initialize experiments (non-dist as an example)"""
+        """Initialize experiments with automatic multi-GPU support."""
         self.args = args
 
+        # 1. Parse GPUs and strategy
+        gpu_input = args.gpus
+        print(f"DEBUG: Initial gpu_input={gpu_input}, type={type(gpu_input)}")
+
+        if isinstance(gpu_input, (list, tuple)):
+            if len(gpu_input) == 1 and str(gpu_input[0]).lower() == 'all':
+                devices = -1
+            else:
+                # Convert all to ints if they are digits
+                devices = []
+                for g in gpu_input:
+                    if str(g).isdigit():
+                        devices.append(int(g))
+                    else:
+                        devices.append(g) # keep as is (e.g., 'cuda:0')
+        elif isinstance(gpu_input, str):
+            if gpu_input.lower() == 'all':
+                devices = -1
+            elif gpu_input.isdigit():
+                devices = int(gpu_input)
+            else:
+                devices = gpu_input
+        else:
+            devices = gpu_input
+        
+        # Ensure devices=0 is treated as ID [0] to avoid Lightning defaults (CPU)
+        if devices == 0:
+            devices = [0]
+            
+        self.args.gpus = devices
+        print(f"DEBUG: Final devices={self.args.gpus} (type={type(self.args.gpus)})")
+        
+        # Determine strategy: Use DDP if multiple GPUs are present
+        num_devices = 0
+        if self.args.gpus == -1:
+            num_devices = torch.cuda.device_count()
+        elif isinstance(self.args.gpus, list):
+            num_devices = len(self.args.gpus)
+        elif isinstance(self.args.gpus, int):
+            # If it's a count like 2, use 2. If it's ID 0, use 1.
+            num_devices = self.args.gpus if self.args.gpus > 1 else 1
+        
+        if num_devices > 1:
+            strategy = 'ddp'
+            self.args.dist = True
+            print(f"Multi-GPU detected ({num_devices} devices). Using DDP strategy.")
+        else:
+            self.args.dist = False
+
         base_dir = args.res_dir if args.res_dir is not None else 'work_dirs'
-        save_dir = osp.join(base_dir, args.ex_name if not args.ex_name.startswith(args.res_dir) \
-            else args.ex_name.split(args.res_dir+'/')[-1])
+        
+        # DDP Stability: Synchronize experiment name and timestamp across ALL ranks FIRST
+        # This prevents "1EB OOM" and collective desync by ensuring all ranks use the same work_dirs
+        import torch.distributed as dist
+        if dist.is_available() and dist.is_initialized():
+            rank = dist.get_rank()
+            metadata = [args.ex_name, args.setup_time]
+            dist.broadcast_object_list(metadata, src=0)
+            args.ex_name, args.setup_time = metadata
+            print(f"DDP Metadata Synced (Rank {rank}): {args.ex_name}")
+            dist.barrier()
+
+        save_dir = osp.join(base_dir, args.ex_name if not args.ex_name.startswith(base_dir) \
+            else args.ex_name.split(base_dir+'/')[-1])
         ckpt_dir = osp.join(save_dir, 'checkpoints')
 
         seed_everything(args.seed)
         self.data = self._get_data(dataloaders)
-        # Derive in_shape and sensible defaults from a real
         
-        start_time = time.time()
-        batch = next(iter(self.data.train_loader))
-        bx = batch[0]  # First element is input data
-        # bx: (B, T, C, H, W)
-        _, T, C, H, W = bx.shape
-        self.args.in_shape = [int(T), int(C), int(H), int(W)]
-        print(f"Time taken to get data from dataloader: {time.time() - start_time} seconds")
+        # 2. Derive in_shape and out_C from a single dataset sample without spawning workers
+        # We also sync this to be 100% sure all ranks agree on the model architecture
+        if dist.is_available() and dist.is_initialized():
+            # Already calculated locally in Rank 0, but others might have slight race conditions or different views
+            if dist.get_rank() == 0:
+                sample_dataset = self.data.train_loader.dataset
+                data_sample, label_sample, _ = sample_dataset[0]
+                if len(data_sample.shape) == 4:
+                    T, C, H, W = data_sample.shape
+                else:
+                    C_total, H, W = data_sample.shape
+                    T = args.pre_seq_length
+                    C = C_total // T
+                out_C = label_sample.shape[1] if len(label_sample.shape) == 4 else label_sample.shape[0]
+                shape_meta = [int(T), int(C), int(H), int(W), int(out_C)]
+            else:
+                shape_meta = [0, 0, 0, 0, 0]
+            
+            dist.broadcast_object_list(shape_meta, src=0)
+            T, C, H, W, out_C = shape_meta
+        else:
+            sample_dataset = self.data.train_loader.dataset
+            data_sample, label_sample, _ = sample_dataset[0]
+            if len(data_sample.shape) == 4:
+                T, C, H, W = data_sample.shape
+            else:
+                C_total, H, W = data_sample.shape
+                T = args.pre_seq_length
+                C = C_total // T
+            out_C = label_sample.shape[1] if len(label_sample.shape) == 4 else label_sample.shape[0]
 
-        # Remove duplicate arguments from args to avoid duplication
+        self.args.in_shape = [int(T), int(C), int(H), int(W)]
+        self.args.out_C = int(out_C)
+        print(f"Final Model Config: Input {self.args.in_shape}, Output {self.args.out_C}")
+
         args_dict = self.args.__dict__.copy()
-        args_dict.pop('steps_per_epoch', None)
-        args_dict.pop('test_mean', None)
-        args_dict.pop('test_std', None)
-        args_dict.pop('save_dir', None)
+        for k in ['steps_per_epoch', 'test_mean', 'test_std', 'save_dir']:
+            args_dict.pop(k, None)
         
         self.method = WINDY(steps_per_epoch=len(self.data.train_loader), \
             test_mean=self.data.test_mean, test_std=self.data.test_std, save_dir=save_dir, **args_dict)
         callbacks, self.save_dir = self._load_callbacks(save_dir, ckpt_dir)
-        # Choose strategy: use DDP explicitly if requested and multiple devices
-        requested_strategy = 'ddp' if (self.args.dist and isinstance(self.args.gpus, (list, tuple)) and len(self.args.gpus) > 1) else strategy
-        self.trainer = self._init_trainer(self.args, callbacks, requested_strategy)
+        self.trainer = self._init_trainer(self.args, callbacks, strategy)
 
     def _init_trainer(self, args, callbacks, strategy):
         # Lightning accepts either list of indices or int count; we pass list
@@ -99,13 +181,14 @@ class BaseExperiment(object):
 
     def _load_callbacks(self, save_dir, ckpt_dir):
         method_info = None
-        if self.args.dist == 0:
+        rank, _ = get_dist_info()
+        if rank == 0:
             if not self.args.no_display_method_info:
                 method_info = self.display_method_info(self.args)
 
         setup_callback = SetupCallback(
             prefix = 'train' if (not self.args.test) else 'test',
-            setup_time = time.strftime('%Y%m%d_%H%M%S', time.localtime()),
+            setup_time = self.args.setup_time, # Consistent across ranks
             save_dir = save_dir,
             ckpt_dir = ckpt_dir,
             args = self.args,
@@ -154,7 +237,10 @@ class BaseExperiment(object):
         """Plot the basic infomation of supported methods"""
         device = torch.device(args.device)
         if args.device == 'cuda':
-            assign_gpu = 'cuda:' + (str(args.gpus[0]) if len(args.gpus) == 1 else '0')
+            if isinstance(args.gpus, list):
+                assign_gpu = 'cuda:' + (str(args.gpus[0]) if len(args.gpus) > 0 else '0')
+            else:
+                assign_gpu = 'cuda:0'
             device = torch.device(assign_gpu)
         T, C, H, W = args.in_shape
         input_dummy = torch.ones(1, args.pre_seq_length, C, H, W).to(device)
